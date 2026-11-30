@@ -9,6 +9,7 @@ const Lifecycle = (() => {
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
   const MAX_LIST = 50;
+  const MAX_REMARKS = 50;
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -62,9 +63,10 @@ const Lifecycle = (() => {
     let nearDone = false;
     let nearTry = -Infinity;
     let noted = null;
+    let pendingKey = null;
 
     function curtainActs(acts) {
-      const want = state === 'wait' && logged && pressedAt === null;
+      const want = state === 'wait' && (logged || pressedAt !== null);
       if (want !== curtain) {
         curtain = want;
         acts.push(want ? 'curtain:show' : 'curtain:hide');
@@ -111,7 +113,7 @@ const Lifecycle = (() => {
             acts.push('skip:time:' + why);
           }
         } else {
-          remember(key);
+          pendingKey = key;
           pressedAt = t;
           acts.push('press:time');
         }
@@ -141,7 +143,13 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
+    function pressed() {
+      if (pendingKey !== null) remember(pendingKey);
+      pendingKey = null;
+    }
+
     function pressFailed() {
+      pendingKey = null;
       if (state === 'wait') pressedAt = null;
       return curtainActs([]);
     }
@@ -153,6 +161,7 @@ const Lifecycle = (() => {
       observe,
       lift,
       lower,
+      pressed,
       pressFailed,
       get state() {
         return state;
@@ -161,6 +170,10 @@ const Lifecycle = (() => {
         return pressedAt !== null;
       },
     };
+  }
+
+  function faultOf(startFault, stalled) {
+    return startFault || (stalled ? 'camera' : null);
   }
 
   function beatStatus(v) {
@@ -180,6 +193,37 @@ const Lifecycle = (() => {
       const more = step(queue.shift());
       if (Array.isArray(more)) queue.push(...more);
     }
+  }
+
+  function keepMarks(root, want, onFix, MO, max) {
+    let n = 0;
+    let done = false;
+    const mo = new MO(() => fix());
+    function fix() {
+      if (done) return;
+      const w = want() || {};
+      for (const k of Object.keys(w)) {
+        const v = w[k];
+        if (v === null || v === undefined || root.dataset[k] === v) continue;
+        if (n >= max) {
+          done = true;
+          mo.disconnect();
+          onFix(null);
+          return;
+        }
+        root.dataset[k] = v;
+        n++;
+        onFix(k);
+      }
+    }
+    mo.observe(root, { attributes: true, attributeFilter: ['data-frame', 'data-frame-state'] });
+    return {
+      fix,
+      stop() {
+        done = true;
+        mo.disconnect();
+      },
+    };
   }
 
   function push(list, item) {
@@ -219,6 +263,8 @@ const Lifecycle = (() => {
       chimes: [],
       overlays: 0,
       heartbeat: null,
+      fault: null,
+      remarks: 0,
       errors: [],
     };
     g.__FRAME_LIFE__ = rec;
@@ -227,16 +273,29 @@ const Lifecycle = (() => {
     const lock = Lockdown.start({ css: typeof x.css === 'string' ? x.css : '', home: cfg.home, museHosts: cfg.museHosts, loginHosts: cfg.loginHosts });
     const kindNow = () => (lock.decision ? lock.decision.kind : null);
     rec.kind = kindNow();
-    if (rec.kind === 'muse') rec.state = 'wait';
+    if (rec.kind === 'muse') {
+      rec.state = 'wait';
+      doc.documentElement.dataset.frameState = 'wait';
+    }
+    try {
+      const mark = frame && frame.version !== undefined && frame.version !== null ? String(frame.version) : null;
+      keepMarks(doc.documentElement, () => ({ frame: mark, frameState: rec.kind === 'muse' ? rec.state : null }), (k) => {
+        if (k === null) err('marks', '印を ' + MAX_REMARKS + ' 回戻したので、見るのをやめた');
+        else rec.remarks++;
+      }, g.MutationObserver, MAX_REMARKS).fix();
+    } catch (e) {
+      err('marks', e);
+    }
     const view = () => {
       const r = Call.find(doc).reason;
       return { logged: r !== 'none', inCall: r === 'in-call' };
     };
     let fault = null;
+    let stalled = false;
     const beat = Heartbeat.start({
       url: cfg.ping,
       status: () =>
-        beatStatus({ kind: kindNow(), why: lock.decision ? lock.decision.why : '', logged: kindNow() === 'muse' && view().logged, fault, state: rec.state }),
+        beatStatus({ kind: kindNow(), why: lock.decision ? lock.decision.why : '', logged: kindNow() === 'muse' && view().logged, fault: rec.fault, state: rec.state }),
     });
     rec.heartbeat = beat.record;
     if (rec.kind !== 'muse') return rec;
@@ -302,9 +361,11 @@ const Lifecycle = (() => {
         if (a === 'curtain:show') curtain.show();
         else if (a === 'curtain:hide') curtain.hide();
         else if (a === 'press:near' || a === 'press:time') {
+          lock.hold(true);
           const r = Call.press(doc);
           push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
           if (r !== 'ok') return machine.pressFailed(now());
+          machine.pressed();
         } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
         else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
         else if (a === 'call:start') {
@@ -327,6 +388,7 @@ const Lifecycle = (() => {
         }
         return null;
       });
+      lock.hold(machine.pressing);
     }
 
     const tick = () => {
@@ -354,11 +416,16 @@ const Lifecycle = (() => {
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
           onError: (e) => err('presence', e),
+          onStall: (on) => {
+            stalled = !!on;
+            rec.fault = faultOf(fault, stalled);
+          },
         });
         rec.presence = 'on';
         if (machine.state === 'call') presence.setInCall(true);
       } catch (e) {
         fault = 'presence';
+        rec.fault = faultOf(fault, stalled);
         rec.presence = 'failed';
         err('presence', e);
       }
@@ -366,5 +433,5 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, parseTimes, dueKey, createMachine, drain, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, parseTimes, dueKey, createMachine, drain, keepMarks, faultOf, beatStatus, start };
 })();

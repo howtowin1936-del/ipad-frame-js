@@ -359,6 +359,14 @@ const Presence = (() => {
     const fail = (e) => {
       if (p.onError) p.onError(e);
     };
+    const stall = (on) => {
+      if (!p.onStall) return;
+      try {
+        p.onStall(on);
+      } catch (e) {
+        fail(e);
+      }
+    };
     const fresh = () => {
       let f = true;
       if (rvfc) f = frames !== seen;
@@ -378,7 +386,10 @@ const Presence = (() => {
       const ok = fresh() && vw > 0 && vh > 0 && !(typeof v.readyState === 'number' && v.readyState < 2);
       if (ok) {
         staleSince = null;
-        told = false;
+        if (told) {
+          told = false;
+          stall(false);
+        }
         try {
           const k = 320 / Math.max(vw, vh);
           canvas.width = Math.round(vw * k);
@@ -395,6 +406,7 @@ const Presence = (() => {
           told = true;
           const why = track ? '（track ' + track.readyState + (track.muted ? '・muted' : '') + '）' : '';
           fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + why));
+          stall(true);
         }
       }
       let ev = null;
@@ -429,7 +441,7 @@ const Presence = (() => {
       throw e;
     }
     const canvas = document.createElement('canvas');
-    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError });
+    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
@@ -543,10 +555,11 @@ const Lockdown = (() => {
     let style = null;
     let stopped = false;
     let timer = null;
+    let held = false;
 
     function onEvent(e) {
       if (!e.isTrusted) return;
-      if (marked.surface.size === 0) return;
+      if (marked.surface.size === 0 && !held) return;
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
       const b = allowedButton(path.length ? path[0] : e.target);
       if (b && marked.surface.has(b.closest(SURFACE))) return;
@@ -647,6 +660,7 @@ const Lockdown = (() => {
     function stop() {
       if (stopped) return;
       stopped = true;
+      held = false;
       mo.disconnect();
       if (timer !== null && typeof win.clearTimeout === 'function') win.clearTimeout(timer);
       timer = null;
@@ -662,6 +676,12 @@ const Lockdown = (() => {
     const inst = Object.freeze({
       stop,
       stats: () => Object.assign({}, drops),
+      hold(on) {
+        held = !stopped && !!on;
+      },
+      get held() {
+        return held;
+      },
       get decision() {
         return decision;
       },
@@ -1376,6 +1396,7 @@ const Lifecycle = (() => {
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
   const MAX_LIST = 50;
+  const MAX_REMARKS = 50;
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -1429,9 +1450,10 @@ const Lifecycle = (() => {
     let nearDone = false;
     let nearTry = -Infinity;
     let noted = null;
+    let pendingKey = null;
 
     function curtainActs(acts) {
-      const want = state === 'wait' && logged && pressedAt === null;
+      const want = state === 'wait' && (logged || pressedAt !== null);
       if (want !== curtain) {
         curtain = want;
         acts.push(want ? 'curtain:show' : 'curtain:hide');
@@ -1478,7 +1500,7 @@ const Lifecycle = (() => {
             acts.push('skip:time:' + why);
           }
         } else {
-          remember(key);
+          pendingKey = key;
           pressedAt = t;
           acts.push('press:time');
         }
@@ -1508,7 +1530,13 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
+    function pressed() {
+      if (pendingKey !== null) remember(pendingKey);
+      pendingKey = null;
+    }
+
     function pressFailed() {
+      pendingKey = null;
       if (state === 'wait') pressedAt = null;
       return curtainActs([]);
     }
@@ -1520,6 +1548,7 @@ const Lifecycle = (() => {
       observe,
       lift,
       lower,
+      pressed,
       pressFailed,
       get state() {
         return state;
@@ -1528,6 +1557,10 @@ const Lifecycle = (() => {
         return pressedAt !== null;
       },
     };
+  }
+
+  function faultOf(startFault, stalled) {
+    return startFault || (stalled ? 'camera' : null);
   }
 
   function beatStatus(v) {
@@ -1547,6 +1580,37 @@ const Lifecycle = (() => {
       const more = step(queue.shift());
       if (Array.isArray(more)) queue.push(...more);
     }
+  }
+
+  function keepMarks(root, want, onFix, MO, max) {
+    let n = 0;
+    let done = false;
+    const mo = new MO(() => fix());
+    function fix() {
+      if (done) return;
+      const w = want() || {};
+      for (const k of Object.keys(w)) {
+        const v = w[k];
+        if (v === null || v === undefined || root.dataset[k] === v) continue;
+        if (n >= max) {
+          done = true;
+          mo.disconnect();
+          onFix(null);
+          return;
+        }
+        root.dataset[k] = v;
+        n++;
+        onFix(k);
+      }
+    }
+    mo.observe(root, { attributes: true, attributeFilter: ['data-frame', 'data-frame-state'] });
+    return {
+      fix,
+      stop() {
+        done = true;
+        mo.disconnect();
+      },
+    };
   }
 
   function push(list, item) {
@@ -1586,6 +1650,8 @@ const Lifecycle = (() => {
       chimes: [],
       overlays: 0,
       heartbeat: null,
+      fault: null,
+      remarks: 0,
       errors: [],
     };
     g.__FRAME_LIFE__ = rec;
@@ -1594,16 +1660,29 @@ const Lifecycle = (() => {
     const lock = Lockdown.start({ css: typeof x.css === 'string' ? x.css : '', home: cfg.home, museHosts: cfg.museHosts, loginHosts: cfg.loginHosts });
     const kindNow = () => (lock.decision ? lock.decision.kind : null);
     rec.kind = kindNow();
-    if (rec.kind === 'muse') rec.state = 'wait';
+    if (rec.kind === 'muse') {
+      rec.state = 'wait';
+      doc.documentElement.dataset.frameState = 'wait';
+    }
+    try {
+      const mark = frame && frame.version !== undefined && frame.version !== null ? String(frame.version) : null;
+      keepMarks(doc.documentElement, () => ({ frame: mark, frameState: rec.kind === 'muse' ? rec.state : null }), (k) => {
+        if (k === null) err('marks', '印を ' + MAX_REMARKS + ' 回戻したので、見るのをやめた');
+        else rec.remarks++;
+      }, g.MutationObserver, MAX_REMARKS).fix();
+    } catch (e) {
+      err('marks', e);
+    }
     const view = () => {
       const r = Call.find(doc).reason;
       return { logged: r !== 'none', inCall: r === 'in-call' };
     };
     let fault = null;
+    let stalled = false;
     const beat = Heartbeat.start({
       url: cfg.ping,
       status: () =>
-        beatStatus({ kind: kindNow(), why: lock.decision ? lock.decision.why : '', logged: kindNow() === 'muse' && view().logged, fault, state: rec.state }),
+        beatStatus({ kind: kindNow(), why: lock.decision ? lock.decision.why : '', logged: kindNow() === 'muse' && view().logged, fault: rec.fault, state: rec.state }),
     });
     rec.heartbeat = beat.record;
     if (rec.kind !== 'muse') return rec;
@@ -1669,9 +1748,11 @@ const Lifecycle = (() => {
         if (a === 'curtain:show') curtain.show();
         else if (a === 'curtain:hide') curtain.hide();
         else if (a === 'press:near' || a === 'press:time') {
+          lock.hold(true);
           const r = Call.press(doc);
           push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
           if (r !== 'ok') return machine.pressFailed(now());
+          machine.pressed();
         } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
         else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
         else if (a === 'call:start') {
@@ -1694,6 +1775,7 @@ const Lifecycle = (() => {
         }
         return null;
       });
+      lock.hold(machine.pressing);
     }
 
     const tick = () => {
@@ -1721,11 +1803,16 @@ const Lifecycle = (() => {
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
           onError: (e) => err('presence', e),
+          onStall: (on) => {
+            stalled = !!on;
+            rec.fault = faultOf(fault, stalled);
+          },
         });
         rec.presence = 'on';
         if (machine.state === 'call') presence.setInCall(true);
       } catch (e) {
         fault = 'presence';
+        rec.fault = faultOf(fault, stalled);
         rec.presence = 'failed';
         err('presence', e);
       }
@@ -1733,7 +1820,7 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, parseTimes, dueKey, createMachine, drain, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, parseTimes, dueKey, createMachine, drain, keepMarks, faultOf, beatStatus, start };
 })();
 const FRAME_CSS = "html[data-ipad-frame-lock][data-ipad-frame-call] {\n  -webkit-touch-callout: none !important;\n  -webkit-user-select: none !important;\n  user-select: none !important;\n  touch-action: none !important;\n}\nhtml[data-ipad-frame-call] body *:not([data-ipad-frame-surface]):not([data-ipad-frame-surface] *) {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-up] {\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  perspective: none !important;\n  transform-style: flat !important;\n  offset-path: none !important;\n  content-visibility: visible !important;\n  filter: none !important;\n  -webkit-backdrop-filter: none !important;\n  backdrop-filter: none !important;\n  contain: none !important;\n  container-type: normal !important;\n  will-change: auto !important;\n  clip-path: none !important;\n  -webkit-mask: none !important;\n  mask: none !important;\n  opacity: 1 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] {\n  position: fixed !important;\n  inset: 0 !important;\n  width: auto !important;\n  height: auto !important;\n  min-width: 0 !important;\n  min-height: 0 !important;\n  max-width: none !important;\n  max-height: none !important;\n  margin: 0 !important;\n  border-radius: 0 !important;\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  z-index: 2147483646 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] :is(button, [role=\"button\"]):not([data-ipad-frame-allow]),\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [role=\"status\"] {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] {\n  opacity: 1 !important;\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-allow] {\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\n";
 document.documentElement.dataset.frame = String(frame.version);

@@ -96,10 +96,11 @@ const Lockdown = (() => {
     let style = null;
     let stopped = false;
     let timer = null;
+    let held = false;
 
     function onEvent(e) {
       if (!e.isTrusted) return;
-      if (marked.surface.size === 0) return;
+      if (marked.surface.size === 0 && !held) return;
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
       const b = allowedButton(path.length ? path[0] : e.target);
       if (b && marked.surface.has(b.closest(SURFACE))) return;
@@ -200,6 +201,7 @@ const Lockdown = (() => {
     function stop() {
       if (stopped) return;
       stopped = true;
+      held = false;
       mo.disconnect();
       if (timer !== null && typeof win.clearTimeout === 'function') win.clearTimeout(timer);
       timer = null;
@@ -215,6 +217,12 @@ const Lockdown = (() => {
     const inst = Object.freeze({
       stop,
       stats: () => Object.assign({}, drops),
+      hold(on) {
+        held = !stopped && !!on;
+      },
+      get held() {
+        return held;
+      },
       get decision() {
         return decision;
       },

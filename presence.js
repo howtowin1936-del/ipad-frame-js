@@ -283,6 +283,14 @@ const Presence = (() => {
     const fail = (e) => {
       if (p.onError) p.onError(e);
     };
+    const stall = (on) => {
+      if (!p.onStall) return;
+      try {
+        p.onStall(on);
+      } catch (e) {
+        fail(e);
+      }
+    };
     const fresh = () => {
       let f = true;
       if (rvfc) f = frames !== seen;
@@ -302,7 +310,10 @@ const Presence = (() => {
       const ok = fresh() && vw > 0 && vh > 0 && !(typeof v.readyState === 'number' && v.readyState < 2);
       if (ok) {
         staleSince = null;
-        told = false;
+        if (told) {
+          told = false;
+          stall(false);
+        }
         try {
           const k = 320 / Math.max(vw, vh);
           canvas.width = Math.round(vw * k);
@@ -319,6 +330,7 @@ const Presence = (() => {
           told = true;
           const why = track ? '（track ' + track.readyState + (track.muted ? '・muted' : '') + '）' : '';
           fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + why));
+          stall(true);
         }
       }
       let ev = null;
@@ -353,7 +365,7 @@ const Presence = (() => {
       throw e;
     }
     const canvas = document.createElement('canvas');
-    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError });
+    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
     const timer = setInterval(step.tick, 500);
     return {
       machine,

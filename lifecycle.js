@@ -344,6 +344,11 @@ const Lifecycle = (() => {
         shot.why = r.why;
         shot.tries = r.tries;
         shot.clicks = r.clicks;
+        shot.dropped = r.dropped;
+        if (r.left > 0) {
+          shot.left = r.left;
+          err('photo', '下書きが ' + r.left + ' 枚残った（' + r.why + '）');
+        }
         if (r.ok && rec.state === 'call') {
           Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
           if (Overlay.show(got.blob, { doc }).shown) rec.overlays++;

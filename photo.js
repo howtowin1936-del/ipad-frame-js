@@ -4,6 +4,7 @@ const Photo = (() => {
   const LOG = '[role="log"][aria-label="チャットメッセージ"]';
   const USER_IMG = '[data-message-role="user"] img';
   const SEND = Object.freeze(['送信', 'Send']);
+  const DROP = Object.freeze(['添付ファイルを削除']);
   const DEFAULTS = Object.freeze({
     long: 1280,
     short: 960,
@@ -15,6 +16,7 @@ const Photo = (() => {
     pollMs: 100,
     constraintMs: 3000,
     encodeMs: 5000,
+    dropMs: 3000,
   });
 
   const msg = (e) => (e && e.message ? e.message : String(e));
@@ -122,20 +124,50 @@ const Photo = (() => {
   const labelOf = (b) => (b.getAttribute('aria-label') || '').trim();
   const formOf = (el) => el.form || (el.closest && el.closest('form')) || null;
 
-  function parts(doc) {
+  const buttons = (doc, labels) => Array.from(doc.querySelectorAll('button[aria-label]')).filter((b) => labels.includes(labelOf(b)));
+
+  function inputOf(doc) {
     const inputs = Array.from(doc.querySelectorAll('input[type="file"]')).filter((i) => !i.accept || /image/.test(i.accept));
-    const sends = Array.from(doc.querySelectorAll('button[aria-label]')).filter((b) => SEND.includes(labelOf(b)));
-    if (inputs.length === 0) return { input: null, send: null, why: 'no-input' };
-    if (sends.length === 0) return { input: null, send: null, why: 'no-send' };
+    if (inputs.length === 0) return { input: null, why: 'no-input' };
+    const sends = buttons(doc, SEND);
     const paired = inputs.find((i) => formOf(i) && sends.some((b) => formOf(b) === formOf(i)));
-    const input = paired || inputs[0];
+    return { input: paired || inputs[0], why: null };
+  }
+
+  function sendOf(doc, input) {
+    const sends = buttons(doc, SEND);
+    if (sends.length === 0) return { send: null, why: 'no-send' };
     const mates = sends.filter((b) => formOf(input) && formOf(b) === formOf(input));
-    if (mates.length === 1) return { input, send: mates[0], why: null };
-    if (sends.length === 1) return { input, send: sends[0], why: null };
-    return { input: null, send: null, why: 'many-send:' + sends.length };
+    if (mates.length === 1) return { send: mates[0], why: null };
+    if (sends.length === 1) return { send: sends[0], why: null };
+    return { send: null, why: 'many-send:' + sends.length };
   }
 
   const canPress = (b) => !!b && b.isConnected && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+
+  const drops = (doc) => {
+    const log = doc.querySelector(LOG);
+    return buttons(doc, DROP).filter((b) => !(log && log.contains(b)));
+  };
+
+  async function drop(doc, o) {
+    const end = now() + o.dropMs;
+    let pressed = 0;
+    for (;;) {
+      const list = drops(doc);
+      const left = list.length || (buttons(doc, SEND).length > 0 ? 1 : 0);
+      if (left === 0 || now() >= end) return { pressed, left };
+      const b = list.find(canPress);
+      if (!b) {
+        await sleep(o.pollMs);
+        continue;
+      }
+      b.click();
+      pressed++;
+      await until(() => !b.isConnected || drops(doc).length < list.length, end, o.pollMs);
+    }
+  }
+
   const userImgs = (doc) => {
     const log = doc.querySelector(LOG);
     return log ? Array.from(log.querySelectorAll(USER_IMG)) : [];
@@ -165,33 +197,64 @@ const Photo = (() => {
     const o = Object.assign({}, DEFAULTS, opts || {});
     const t0 = now();
     const base = new Set(userImgs(doc));
+    let tries = 0;
+    let clicks = 0;
+    let puts = 0;
+    let dropped = 0;
+    let seen = false;
+    let input = null;
     const landed = () => {
       if (clicks === 0) return false;
       const list = userImgs(doc);
       return list.length > base.size && list.some((i) => !base.has(i));
     };
-    const done = (ok, why, extra) => Object.assign({ ok, why, tries, clicks, ms: Math.round(now() - t0) }, extra || {});
-    let tries = 0;
-    let clicks = 0;
-    let input = null;
-    try {
+    let left = 0;
+    let sendWhy = null;
+    const pressable = () => {
+      const s = sendOf(doc, input);
+      sendWhy = s.why;
+      if (s.send) seen = true;
+      return canPress(s.send) ? s.send : null;
+    };
+    const many = () => !!sendWhy && sendWhy.startsWith('many-send');
+    async function attempt() {
       while (tries < o.tries) {
-        const p = parts(doc);
-        if (p.why) return done(false, p.why);
+        const p = inputOf(doc);
+        if (p.why) return { ok: false, why: p.why };
         input = p.input;
         tries++;
-        if (tries === 1 || (clicks === 0 && !canPress(p.send))) put(p.input, blob);
-        const ready = await until(() => landed() || canPress(p.send), now() + o.landMs, o.pollMs);
-        if (landed()) return done(true, 'landed');
-        if (!ready) continue;
-        p.send.click();
+        if (tries === 1 || (clicks === 0 && !pressable())) {
+          const d = await drop(doc, o);
+          dropped += d.pressed;
+          left = d.left;
+          if (d.left > 0) return { ok: false, why: 'draft-left' };
+          put(input, blob);
+          puts++;
+        }
+        const ready = await until(() => landed() || pressable() || many(), now() + o.landMs, o.pollMs);
+        if (landed()) return { ok: true, why: 'landed' };
+        if (many()) return { ok: false, why: sendWhy };
+        if (!ready || typeof ready.click !== 'function') continue;
+        const n = drops(doc).length;
+        if (n > 1) return { ok: false, why: 'many-draft:' + n };
+        ready.click();
         clicks++;
-        if (await until(landed, now() + o.landMs, o.pollMs)) return done(true, 'landed');
+        if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
       }
-      return done(false, 'timeout');
+      return { ok: false, why: seen ? 'timeout' : 'no-send' };
+    }
+    let r = null;
+    try {
+      r = await attempt();
     } finally {
       empty(input);
+      if (puts > 0 && !(r && r.ok)) {
+        const d = await drop(doc, o);
+        dropped += d.pressed;
+        left = d.left;
+      }
     }
+    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0) }, left > 0 ? { left } : {});
   }
 
   let busy = false;
@@ -217,5 +280,5 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, fit, grab, parts, send, shoot };
+  return { DEFAULTS, LOG, SEND, DROP, fit, grab, send, shoot };
 })();

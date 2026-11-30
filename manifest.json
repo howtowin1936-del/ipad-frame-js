@@ -1,0 +1,23 @@
+{
+ "files": {
+  "bundle.js": "c379631ea8c14d30b11c3c46ed3d498ce36cb94e47a7795990ff0cd74f0dc4d3",
+  "call.js": "bc36edffe2d6901527c0798efcf8929cae46bb12cc0f002a315686b196cb4c38",
+  "chime.js": "a875631e9d64ccfe61167cfc6109da80bf1b7966194a76927051cb2567d28649",
+  "curtain.js": "cf2aaba446897a1d9439bc5335a95c334fb07c01cc83c905502ea7af89be0938",
+  "frame.css": "ab73ef6e399f03bac4f20db91560c8b218459216bb1446b7e8c994747f3989c5",
+  "heartbeat.js": "f8eba3098b5557490e6c09589bdba0ae035509d9ef3165824ebfbef4e9b8b84d",
+  "lifecycle.js": "dc58b24d78519de1d1b8ee2c9879d2ff43dc17ebe0a08957da74f0b90e07aeb4",
+  "listen.js": "ef8b2b868934fa841efa644f0926922ca2eaddbf971f820426a7c8c7b1462bd6",
+  "loader.js": "1c11f0cd596459b4b4a7f683f0a65683ee73fa904b7b81c8d3047749d7f07e53",
+  "lockdown.js": "c257f4d7f1403f1d4084f2f9ce8b69d55a9978d2b219f9d725cfe849b0c651bf",
+  "mediapipe/LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "mediapipe/blaze_face_short_range.tflite": "b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f",
+  "mediapipe/vision_bundle.js.txt": "9c2d4373d0f50dfcc91b07b6a884a74c42e163e067757b40fcf24b0edf800f3d",
+  "mediapipe/vision_wasm_internal.js.txt": "2aa5fd3fdd3d8208cd7587df0bb19fb6925c4ea16a76dd025aedc1f64d6a6309",
+  "mediapipe/vision_wasm_internal.wasm": "225bc06c0f51a9cf31fea0e9e0b0243e9e01fb5ef332cc1a7fa6656dbdfdaabf",
+  "overlay.js": "69d3fdf8e9f11668f1dab477ffa09e18ca8ee89fadeb9d122a95ed8241feb6fb",
+  "photo.js": "4bee7b75633ec36dbda4ac6e2d7ecccc366a233640f67a8850d10241a9e074c3",
+  "presence.js": "83771625239331afbdfaa01e3f1d4684d0d190d01655d2a0bec886fb0e62bc51"
+ },
+ "version": 20261130051313
+}

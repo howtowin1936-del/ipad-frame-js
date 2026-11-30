@@ -1,0 +1,61 @@
+html[data-ipad-frame-lock][data-ipad-frame-call] {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  touch-action: none !important;
+}
+html[data-ipad-frame-call] body *:not([data-ipad-frame-surface]):not([data-ipad-frame-surface] *) {
+  visibility: hidden !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-up] {
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
+  rotate: none !important;
+  perspective: none !important;
+  transform-style: flat !important;
+  offset-path: none !important;
+  content-visibility: visible !important;
+  filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  contain: none !important;
+  container-type: normal !important;
+  will-change: auto !important;
+  clip-path: none !important;
+  -webkit-mask: none !important;
+  mask: none !important;
+  opacity: 1 !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-surface] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: auto !important;
+  height: auto !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
+  rotate: none !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  z-index: 2147483646 !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-surface] :is(button, [role="button"]):not([data-ipad-frame-allow]),
+html[data-ipad-frame-call] [data-ipad-frame-surface] [role="status"] {
+  visibility: hidden !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] {
+  opacity: 1 !important;
+  visibility: visible !important;
+  pointer-events: auto !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-allow] {
+  visibility: visible !important;
+  pointer-events: auto !important;
+}

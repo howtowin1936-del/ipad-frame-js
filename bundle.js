@@ -1,0 +1,1740 @@
+const Curtain = (() => {
+  'use strict';
+  const ID = 'ipad-frame-curtain';
+  const STYLE = [
+    ['position', 'fixed'],
+    ['left', '0'],
+    ['top', '0'],
+    ['width', '100vw'],
+    ['height', '100vh'],
+    ['margin', '0'],
+    ['padding', '0'],
+    ['border', '0'],
+    ['background', '#000'],
+    ['z-index', '2147483647'],
+    ['pointer-events', 'auto'],
+    ['touch-action', 'none'],
+  ];
+
+  function create(doc) {
+    let el = null;
+    const node = () => {
+      if (!el) {
+        el = doc.createElement('div');
+        el.id = ID;
+        el.setAttribute('aria-hidden', 'true');
+        for (const [k, v] of STYLE) el.style.setProperty(k, v, 'important');
+      }
+      if (!el.isConnected) doc.documentElement.appendChild(el);
+      return el;
+    };
+    return {
+      show() {
+        node().style.setProperty('display', 'block', 'important');
+      },
+      hide() {
+        if (el) el.style.setProperty('display', 'none', 'important');
+      },
+      get shown() {
+        return !!el && el.isConnected && el.style.getPropertyValue('display') === 'block';
+      },
+    };
+  }
+
+  return { ID, create };
+})();
+const Call = (() => {
+  'use strict';
+  const LABELS = Object.freeze(['通話']);
+  const IN_CALL = Object.freeze(['通話を終了']);
+
+  function find(doc, labels, inCallLabels) {
+    const want = labels || LABELS;
+    const busy = inCallLabels || IN_CALL;
+    const hits = [];
+    let inCall = false;
+    for (const b of doc.querySelectorAll('button[aria-label]')) {
+      const label = (b.getAttribute('aria-label') || '').trim();
+      if (busy.includes(label)) inCall = true;
+      if (want.includes(label)) hits.push(b);
+    }
+    if (inCall) return { button: null, reason: 'in-call' };
+    if (hits.length === 0) return { button: null, reason: 'none' };
+    if (hits.length > 1) return { button: null, reason: 'many:' + hits.length };
+    const b = hits[0];
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return { button: null, reason: 'disabled' };
+    return { button: b, reason: 'ok' };
+  }
+
+  function press(doc, labels, inCallLabels) {
+    const r = find(doc, labels, inCallLabels);
+    if (r.button) r.button.click();
+    return r.reason;
+  }
+
+  return { LABELS, IN_CALL, find, press };
+})();
+const Presence = (() => {
+  'use strict';
+
+  const DEFAULTS = Object.freeze({
+    nearWidth: 0.15,
+    frontal: 0.5,
+    minScore: 0.5,
+    holdMs: 2000,
+    hitRatio: 0.75,
+    graceMs: 1250,
+    maxGapMs: 1500,
+    moveMax: 0.2,
+    absentMs: 60000,
+    stallMs: 10000,
+  });
+
+  const BASE_URL = 'https://howtowin1936-del.github.io/ipad-frame-js/';
+  const FILES = Object.freeze({
+    glue: Object.freeze({ name: 'mediapipe/vision_wasm_internal.js.txt', sha256: '2aa5fd3fdd3d8208cd7587df0bb19fb6925c4ea16a76dd025aedc1f64d6a6309' }),
+    wasm: Object.freeze({ name: 'mediapipe/vision_wasm_internal.wasm', sha256: '225bc06c0f51a9cf31fea0e9e0b0243e9e01fb5ef332cc1a7fa6656dbdfdaabf' }),
+    vision: Object.freeze({ name: 'mediapipe/vision_bundle.js.txt', sha256: '9c2d4373d0f50dfcc91b07b6a884a74c42e163e067757b40fcf24b0edf800f3d' }),
+    model: Object.freeze({ name: 'mediapipe/blaze_face_short_range.tflite', sha256: 'b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f' }),
+  });
+
+  function judgeFace(face, frameW, o) {
+    const score = face && typeof face.score === 'number' ? face.score : 0;
+    const w = face && face.box && typeof face.box.width === 'number' ? face.box.width : 0;
+    const ratio = frameW > 0 ? w / frameW : 0;
+    const ox = face && face.box && typeof face.box.originX === 'number' ? face.box.originX : null;
+    const x = ox !== null && frameW > 0 ? (ox + w / 2) / frameW : null;
+    const seen = score >= o.minScore;
+    let turn = 0;
+    const k = face && Array.isArray(face.keypoints) ? face.keypoints : [];
+    if (k.length >= 6 && k[2] && k[4] && k[5]) {
+      const a = k[2].x - k[4].x;
+      const b = k[5].x - k[2].x;
+      if (a * b > 0) turn = Math.min(Math.abs(a), Math.abs(b)) / Math.max(Math.abs(a), Math.abs(b));
+    }
+    return { seen, near: seen && ratio >= o.nearWidth, frontal: seen && turn >= o.frontal, ratio, turn, score, x };
+  }
+
+  function createMachine(opts) {
+    const o = Object.freeze(Object.assign({}, DEFAULTS, opts || {}));
+    let state = 'waiting';
+    let inCall = false;
+    let tracks = [];
+    let lastObs = null;
+    let lastFace = null;
+
+    function observe(t, faces, frameW) {
+      if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
+      if (lastObs !== null && t - lastObs > o.maxGapMs) tracks = [];
+      lastObs = t;
+      const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
+      const any = js.some((j) => j.seen);
+
+      if (state === 'lit') {
+        if (any) lastFace = t;
+        if (!inCall && t - lastFace >= o.absentMs) {
+          state = 'waiting';
+          tracks = [];
+          return 'lower';
+        }
+        return null;
+      }
+
+      const cands = js.filter((j) => j.near && j.frontal);
+      tracks = tracks.filter((k) => t - k.lastHit <= o.graceMs);
+      const pairs = [];
+      tracks.forEach((k, i) =>
+        cands.forEach((c, j) => {
+          const d = k.x === null || c.x === null ? 0 : Math.abs(c.x - k.x);
+          if (d <= o.moveMax) pairs.push([d, i, j]);
+        }),
+      );
+      pairs.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+      const matchOf = new Map();
+      const usedC = new Set();
+      for (const [, i, j] of pairs) {
+        if (!matchOf.has(i) && !usedC.has(j)) {
+          matchOf.set(i, j);
+          usedC.add(j);
+        }
+      }
+      tracks.forEach((k, i) => {
+        const hit = matchOf.has(i);
+        if (hit) {
+          k.lastHit = t;
+          k.x = cands[matchOf.get(i)].x;
+        }
+        k.obs.push({ t, hit });
+        k.obs = k.obs.filter((w) => w.t >= t - o.holdMs);
+      });
+      cands.forEach((c, j) => {
+        if (!usedC.has(j)) tracks.push({ start: t, lastHit: t, x: c.x, obs: [{ t, hit: true }] });
+      });
+      const ready = tracks.some(
+        (k) => k.lastHit === t && t - k.start >= o.holdMs && k.obs.filter((w) => w.hit).length / k.obs.length >= o.hitRatio,
+      );
+      if (ready) {
+        state = 'lit';
+        lastFace = t;
+        tracks = [];
+        return 'lift';
+      }
+      return null;
+    }
+
+    function setInCall(v, t) {
+      inCall = !!v;
+      if (!inCall && state === 'lit' && typeof t === 'number') lastFace = t;
+    }
+
+    return {
+      observe,
+      setInCall,
+      get state() {
+        return state;
+      },
+      get inCall() {
+        return inCall;
+      },
+      options: o,
+    };
+  }
+
+  function toFaces(result) {
+    const ds = result && Array.isArray(result.detections) ? result.detections : [];
+    return ds.map((d) => ({
+      box: d.boundingBox
+        ? { originX: d.boundingBox.originX, width: d.boundingBox.width, height: d.boundingBox.height }
+        : { originX: 0, width: 0, height: 0 },
+      score: d.categories && d.categories[0] ? d.categories[0].score : 0,
+      keypoints: (d.keypoints || []).map((p) => ({ x: p.x, y: p.y })),
+    }));
+  }
+
+  async function sha256Hex(bytes) {
+    const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    let s = '';
+    for (const b of d) s += b.toString(16).padStart(2, '0');
+    return s;
+  }
+
+  function fetchFrom(baseUrl) {
+    const base = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
+    return async (name) => {
+      const r = await fetch(base + name, { cache: 'no-cache', credentials: 'omit' });
+      if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
+      return new Uint8Array(await r.arrayBuffer());
+    };
+  }
+
+  async function getVerified(getFile, f) {
+    const b = await getFile(f.name);
+    if (!(b instanceof Uint8Array)) throw new Error(f.name + ': バイトでない');
+    if ((await sha256Hex(b)) !== f.sha256) throw new Error(f.name + ' の sha256 が FILES と違う');
+    return b;
+  }
+
+  function runVendor(code, exportName) {
+    const tail = '\n;return typeof ' + exportName + " === 'undefined' ? undefined : " + exportName + ';';
+    try {
+      return new Function(code + tail)();
+    } catch (e) {
+      if (!(e && e.name === 'EvalError')) throw e;
+    }
+    const doc = globalThis.document;
+    if (!doc || !doc.createElement) throw new Error('new Function が止められ、script を差し込む document も無い');
+    const slot = '__presenceVendor_' + Math.random().toString(36).slice(2);
+    const hand = { done: false, value: undefined, error: undefined };
+    const withNonce = doc.querySelector('script[nonce]');
+    const s = doc.createElement('script');
+    if (withNonce && withNonce.nonce) s.nonce = withNonce.nonce;
+    s.textContent =
+      '(function(h){try{h.value=(function(){' + code + tail + '\n})();}catch(e){h.error=e;}h.done=true;})(window[' +
+      JSON.stringify(slot) + ']);';
+    globalThis[slot] = hand;
+    try {
+      (doc.head || doc.documentElement).appendChild(s);
+      s.remove();
+    } finally {
+      delete globalThis[slot];
+    }
+    if (!hand.done) throw new Error('new Function も script の差し込みも止められた（CSP）');
+    if (hand.error) throw hand.error;
+    return hand.value;
+  }
+
+  async function loadDetector(opts) {
+    const o = opts || {};
+    const getFile = o.getFile || fetchFrom(o.baseUrl || BASE_URL);
+    const [glue, wasm, vision, model] = await Promise.all(
+      [FILES.glue, FILES.wasm, FILES.vision, FILES.model].map((f) => getVerified(getFile, f)),
+    );
+    const dec = new TextDecoder();
+    const factory = runVendor(dec.decode(glue), 'ModuleFactory');
+    const Vision = runVendor(dec.decode(vision), 'Vision');
+    if (typeof factory !== 'function') throw new Error('読み込み役の JS が ModuleFactory を作らない');
+    if (!Vision || !Vision.FaceDetector) throw new Error('vision_bundle が FaceDetector を作らない');
+    let wasmFail;
+    const wasmFailed = new Promise((_, rej) => {
+      wasmFail = rej;
+    });
+    globalThis.ModuleFactory = (m) =>
+      factory(
+        Object.assign(m || {}, {
+          instantiateWasm(imports, ok) {
+            WebAssembly.instantiate(wasm, imports).then((r) => ok(r.instance), (e) => wasmFail(e));
+            return {};
+          },
+        }),
+      );
+    try {
+      return await Promise.race([
+        Vision.FaceDetector.createFromOptions(
+          { wasmLoaderPath: '', wasmBinaryPath: 'vision_wasm_internal.wasm' },
+          {
+            baseOptions: { modelAssetBuffer: model, delegate: 'CPU' },
+            runningMode: 'IMAGE',
+            minDetectionConfidence: o.minScore || DEFAULTS.minScore,
+          },
+        ),
+        wasmFailed,
+      ]);
+    } finally {
+      delete globalThis.ModuleFactory;
+    }
+  }
+
+  async function openCamera() {
+    const md = navigator.mediaDevices;
+    const c = { video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 5 } }, audio: false };
+    const raw = globalThis.MediaDevices && MediaDevices.prototype.getUserMedia;
+    const stream = await (raw ? raw.call(md, c) : md.getUserMedia(c));
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.srcObject = stream;
+    v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none';
+    try {
+      document.documentElement.appendChild(v);
+      await v.play();
+    } catch (e) {
+      for (const t of stream.getTracks()) t.stop();
+      v.remove();
+      throw e;
+    }
+    return {
+      video: v,
+      stream,
+      stop() {
+        for (const t of stream.getTracks()) t.stop();
+        v.remove();
+      },
+    };
+  }
+
+  function makeTick(p) {
+    const { machine, cam, det, canvas } = p;
+    const now = p.now || (() => performance.now());
+    const stallMs = machine.options.stallMs;
+    const g = canvas.getContext('2d');
+    const v = cam.video;
+    const tracks = cam.stream && typeof cam.stream.getVideoTracks === 'function' ? cam.stream.getVideoTracks() : [];
+    const track = tracks[0] || null;
+    const rvfc = typeof v.requestVideoFrameCallback === 'function';
+    let frames = 0;
+    let seen = 0;
+    let handle = null;
+    let stopped = false;
+    let lastTime = null;
+    let staleSince = null;
+    let told = false;
+    if (rvfc) {
+      const onFrame = () => {
+        frames++;
+        if (!stopped) handle = v.requestVideoFrameCallback(onFrame);
+      };
+      handle = v.requestVideoFrameCallback(onFrame);
+    }
+    const fail = (e) => {
+      if (p.onError) p.onError(e);
+    };
+    const fresh = () => {
+      let f = true;
+      if (rvfc) f = frames !== seen;
+      else if (typeof v.currentTime === 'number') f = v.currentTime !== lastTime;
+      seen = frames;
+      lastTime = v.currentTime;
+      if (track && (track.readyState !== 'live' || track.muted)) return false;
+      return f;
+    };
+    function tick() {
+      if (stopped) return;
+      const t = now();
+      let faces = [];
+      let w = canvas.width || 320;
+      const vw = v.videoWidth || v.width;
+      const vh = v.videoHeight || v.height;
+      const ok = fresh() && vw > 0 && vh > 0 && !(typeof v.readyState === 'number' && v.readyState < 2);
+      if (ok) {
+        staleSince = null;
+        told = false;
+        try {
+          const k = 320 / Math.max(vw, vh);
+          canvas.width = Math.round(vw * k);
+          canvas.height = Math.round(vh * k);
+          g.drawImage(v, 0, 0, canvas.width, canvas.height);
+          faces = toFaces(det.detect(canvas));
+          w = canvas.width;
+        } catch (e) {
+          fail(e);
+        }
+      } else {
+        if (staleSince === null) staleSince = t;
+        if (!told && t - staleSince >= stallMs) {
+          told = true;
+          const why = track ? '（track ' + track.readyState + (track.muted ? '・muted' : '') + '）' : '';
+          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + why));
+        }
+      }
+      let ev = null;
+      try {
+        ev = machine.observe(t, faces, w);
+        if (ev === 'lift' && p.onLift) p.onLift();
+        if (ev === 'lower' && p.onLower) p.onLower();
+      } catch (e) {
+        fail(e);
+      }
+      return ev;
+    }
+    return {
+      tick,
+      stop() {
+        stopped = true;
+        if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
+      },
+    };
+  }
+
+  async function start(opts) {
+    const o = opts || {};
+    const machine = createMachine(o.options);
+    const own = !o.detector;
+    const det = o.detector || (await loadDetector({ getFile: o.getFile, baseUrl: o.baseUrl, minScore: machine.options.minScore }));
+    let cam;
+    try {
+      cam = o.camera || (await openCamera());
+    } catch (e) {
+      if (own && det.close) det.close();
+      throw e;
+    }
+    const canvas = document.createElement('canvas');
+    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError });
+    const timer = setInterval(step.tick, 500);
+    return {
+      machine,
+      setInCall: (v) => machine.setInCall(v, performance.now()),
+      stop() {
+        clearInterval(timer);
+        step.stop();
+        cam.stop();
+        if (own && det.close) det.close();
+      },
+    };
+  }
+
+  return { DEFAULTS, BASE_URL, FILES, judgeFace, createMachine, toFaces, sha256Hex, fetchFrom, runVendor, loadDetector, openCamera, makeTick, start };
+})();
+const Lockdown = (() => {
+  'use strict';
+
+  const ALLOW = Object.freeze(['通話音声をミュート', 'ミュート', '通話を終了']);
+  const SURFACE = 'section[data-testid="voice-video-surface"]';
+  const CONTROLS = '[data-testid="voice-video-controls"]';
+  const BUTTONS = 'button, [role="button"]';
+  const HOME = 'https://muse.ai/';
+  const MUSE_HOSTS = Object.freeze(['muse.ai']);
+  const LOGIN_HOSTS = Object.freeze(['auth.meta.com', 'agent.meta.ai', 'www.facebook.com', 'web.facebook.com', 'www.instagram.com']);
+  const EVENTS = Object.freeze([
+    'touchstart', 'touchmove', 'touchend',
+    'pointerdown', 'pointerup',
+    'mousedown', 'mouseup',
+    'click', 'dblclick', 'auxclick', 'contextmenu',
+    'gesturestart', 'gesturechange', 'gestureend',
+    'dragstart', 'selectstart',
+  ]);
+  const MARK = Object.freeze({
+    lock: 'data-ipad-frame-lock',
+    call: 'data-ipad-frame-call',
+    surface: 'data-ipad-frame-surface',
+    up: 'data-ipad-frame-up',
+    allow: 'data-ipad-frame-allow',
+  });
+  const STYLE_ID = 'ipad-frame-style';
+  const RETURN_KEY = 'ipad-frame-js:returns';
+  const DEFAULTS = Object.freeze({ home: HOME, museHosts: MUSE_HOSTS, loginHosts: LOGIN_HOSTS, loopMax: 3, loopMs: 60000 });
+
+  function hostIn(host, list) {
+    return list.some((h) => host === h || host.endsWith('.' + h));
+  }
+
+  function classify(href, o) {
+    if (!o.top) return 'frame';
+    let u;
+    try {
+      u = new URL(href);
+    } catch (e) {
+      return 'skip';
+    }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return 'skip';
+    const host = u.hostname.toLowerCase();
+    if (hostIn(host, o.museHosts)) return 'muse';
+    if (hostIn(host, o.loginHosts)) return 'login';
+    return 'other';
+  }
+
+  function decide(href, o, recent, now) {
+    const kind = classify(href, o);
+    if (kind !== 'other') return { action: 'stay', kind, why: kind };
+    const n = recent.filter((t) => now - t >= 0 && now - t < o.loopMs).length;
+    if (n >= o.loopMax) return { action: 'stay', kind, why: 'loop:' + n };
+    return { action: 'return', kind, why: 'other' };
+  }
+
+  function allowedButton(node) {
+    const el = node && node.nodeType === 1 ? node : node && node.parentElement ? node.parentElement : null;
+    if (!el || typeof el.closest !== 'function') return null;
+    const b = el.closest(BUTTONS);
+    if (!b || !ALLOW.includes((b.getAttribute('aria-label') || '').trim())) return null;
+    const controls = b.closest(CONTROLS);
+    return controls && controls.closest(SURFACE) ? b : null;
+  }
+
+  function lower(list) {
+    return Object.freeze(Array.from(list, (h) => String(h).toLowerCase()));
+  }
+
+  let active = null;
+
+  function start(opts) {
+    if (active) return active;
+    const p = opts || {};
+    const win = p.win || globalThis;
+    const doc = p.doc || win.document;
+    const o = {
+      home: p.home || DEFAULTS.home,
+      museHosts: lower(p.museHosts || DEFAULTS.museHosts),
+      loginHosts: lower(p.loginHosts || DEFAULTS.loginHosts),
+      loopMax: p.loopMax || DEFAULTS.loopMax,
+      loopMs: p.loopMs || DEFAULTS.loopMs,
+      top: true,
+    };
+    try {
+      o.top = win.top === win;
+    } catch (e) {
+      o.top = false;
+    }
+    const now = p.now || (() => Date.now());
+    const css = typeof p.css === 'string' ? p.css : '';
+    const root = doc.documentElement;
+    const drops = { total: 0 };
+    const marked = { surface: new Set(), up: new Set(), allow: new Set() };
+    let decision = null;
+    let style = null;
+    let stopped = false;
+    let timer = null;
+
+    function onEvent(e) {
+      if (!e.isTrusted) return;
+      if (marked.surface.size === 0) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+      const b = allowedButton(path.length ? path[0] : e.target);
+      if (b && marked.surface.has(b.closest(SURFACE))) return;
+      if (e.cancelable) e.preventDefault();
+      e.stopImmediatePropagation();
+      drops[e.type] = (drops[e.type] || 0) + 1;
+      drops.total++;
+    }
+
+    function sync(key, list) {
+      const want = new Set(list);
+      for (const el of marked[key]) if (!want.has(el)) el.removeAttribute(MARK[key]);
+      for (const el of want) if (!el.hasAttribute(MARK[key])) el.setAttribute(MARK[key], '');
+      marked[key] = want;
+    }
+
+    function scan() {
+      if (stopped) return;
+      if (!root.hasAttribute(MARK.lock)) root.setAttribute(MARK.lock, '');
+      if (css) {
+        if (!style) {
+          style = doc.createElement('style');
+          style.id = STYLE_ID;
+          style.textContent = css;
+        }
+        if (!style.isConnected) root.appendChild(style);
+      }
+      const all = doc.querySelectorAll(SURFACE);
+      let s = all[0] || null;
+      if (all.length > 1) s = Array.from(all).find((x) => x.getClientRects().length > 0) || s;
+      const up = [];
+      const allow = [];
+      if (s) {
+        for (let a = s.parentElement; a && a !== root; a = a.parentElement) up.push(a);
+        for (const b of s.querySelectorAll(BUTTONS)) if (allowedButton(b) === b) allow.push(b);
+      }
+      sync('surface', s ? [s] : []);
+      sync('up', up);
+      sync('allow', allow);
+      if (s && !root.hasAttribute(MARK.call)) root.setAttribute(MARK.call, '');
+      if (!s && root.hasAttribute(MARK.call)) root.removeAttribute(MARK.call);
+    }
+
+    function readRecent(store) {
+      try {
+        const a = JSON.parse(store.getItem(RETURN_KEY) || '[]');
+        return Array.isArray(a) ? a.filter((t) => Number.isFinite(t)) : [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function guard() {
+      if (stopped) return;
+      let store = null;
+      try {
+        store = p.storage !== undefined ? p.storage : win.sessionStorage;
+      } catch (e) {
+        store = null;
+      }
+      const recent = store ? readRecent(store) : [];
+      const t = now();
+      decision = decide(String(win.location.href), o, recent, t);
+      if (decision.action !== 'return') {
+        if (decision.why.startsWith('loop:')) retryLater(recent, t);
+        return;
+      }
+      if (store) {
+        try {
+          store.setItem(RETURN_KEY, JSON.stringify(recent.filter((x) => t - x >= 0 && t - x < o.loopMs).concat(t)));
+        } catch (e) {
+        }
+      }
+      win.location.replace(o.home);
+    }
+
+    function retryLater(recent, t) {
+      if (typeof win.setTimeout !== 'function') return;
+      const oldest = Math.min(...recent.filter((x) => t - x >= 0 && t - x < o.loopMs));
+      if (timer !== null && typeof win.clearTimeout === 'function') win.clearTimeout(timer);
+      timer = win.setTimeout(() => {
+        timer = null;
+        guard();
+      }, o.loopMs - (t - oldest) + 1);
+    }
+
+    const onShow = (e) => {
+      if (e.persisted) guard();
+    };
+
+    for (const type of EVENTS) win.addEventListener(type, onEvent, { capture: true, passive: false });
+    win.addEventListener('pageshow', onShow);
+    const mo = new MutationObserver(scan);
+    mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'data-testid', 'role'] });
+    scan();
+    guard();
+
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      mo.disconnect();
+      if (timer !== null && typeof win.clearTimeout === 'function') win.clearTimeout(timer);
+      timer = null;
+      for (const type of EVENTS) win.removeEventListener(type, onEvent, { capture: true });
+      win.removeEventListener('pageshow', onShow);
+      for (const key of Object.keys(marked)) sync(key, []);
+      root.removeAttribute(MARK.call);
+      root.removeAttribute(MARK.lock);
+      if (style) style.remove();
+      if (active === inst) active = null;
+    }
+
+    const inst = Object.freeze({
+      stop,
+      stats: () => Object.assign({}, drops),
+      get decision() {
+        return decision;
+      },
+      get inCall() {
+        return marked.surface.size > 0;
+      },
+    });
+    active = inst;
+    return inst;
+  }
+
+  return { ALLOW, SURFACE, CONTROLS, HOME, MUSE_HOSTS, LOGIN_HOSTS, EVENTS, MARK, STYLE_ID, RETURN_KEY, DEFAULTS, hostIn, classify, decide, allowedButton, start };
+})();
+const Listen = (() => {
+  'use strict';
+
+  const LOG = '[role="log"][aria-label="チャットメッセージ"]';
+  const USER = '[data-message-role="user"]';
+  const DEFAULTS = Object.freeze({
+    settleMs: 800,
+    sameMs: 60000,
+  });
+
+  const SELF = /^\s*自分\s*:\s*/;
+  const LEAD = /^[\p{P}\p{S}]+/u;
+  const TERMINAL = /^[。.!?]/;
+  const WHAT = /これ[\p{P}\p{S}]*(?:何|なに)/gu;
+  const NOT_AFTER_WHAT = Object.freeze(['回', '時', '度', 'でも']);
+  const LOOK = /(?:見て|みて)[ーっ]*/g;
+  const LOOK_NEXT = Object.freeze([
+    ['よ', ['か', 'く']], ['ね', ['え']], ['ごらん', []], ['ほら', []], ['ちょうだい', []], ['くれ', ['た', 'て', 'なかっ']],
+    ['くだ', ['さっ', 'さいまし']], ['下さ', ['っ', 'いまし']], ['ほし', ['かっ', 'くな']], ['欲し', ['かっ', 'くな']], ['見て', []],
+    ['みて', []], ['これ', ['から']], ['この', []], ['こっち', []],
+    ['早く', []], ['はやく', []],
+  ].map(([w, not]) => Object.freeze({ w, not: Object.freeze(not) })));
+
+  function against(tail, nots) {
+    if (nots.some((f) => tail.startsWith(f))) return 'no';
+    if (nots.some((f) => f.length > tail.length && f.startsWith(tail))) return 'maybe';
+    return 'ok';
+  }
+
+  function clean(text) {
+    return String(text == null ? '' : text).normalize('NFKC').replace(SELF, '').replace(/\s+/g, '');
+  }
+
+  function judge(text, settled) {
+    const s = clean(text);
+    let wait = false;
+    for (const m of s.matchAll(WHAT)) {
+      const i = m.index;
+      if (s.slice(Math.max(0, i - 2), i) === 'あれ') continue;
+      const rest = s.slice(i + m[0].length);
+      const a = against(rest, NOT_AFTER_WHAT);
+      if (a === 'no') continue;
+      if (a === 'maybe' && !settled) {
+        wait = true;
+        continue;
+      }
+      return { kind: 'hit', word: 'これ何' };
+    }
+    for (const m of s.matchAll(LOOK)) {
+      const i = m.index;
+      const prev = s[i - 1];
+      if (prev === 'て' || prev === 'で') continue;
+      const rest = s.slice(i + m[0].length);
+      if (TERMINAL.test(rest)) return { kind: 'hit', word: '見て' };
+      const body = rest.replace(LEAD, '');
+      if (body === '') {
+        if (settled) return { kind: 'hit', word: '見て' };
+        wait = true;
+        continue;
+      }
+      const next = LOOK_NEXT.find((n) => body.startsWith(n.w));
+      if (!next) continue;
+      const a = against(body.slice(next.w.length), next.not);
+      if (a === 'no') continue;
+      if (a === 'maybe' && !settled) {
+        wait = true;
+        continue;
+      }
+      return { kind: 'hit', word: '見て' };
+    }
+    return { kind: wait ? 'wait' : 'no', word: null };
+  }
+
+  function createMachine(opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const known = new WeakSet();
+    const old = new WeakSet();
+    const state = new WeakMap();
+    let pending = null;
+    let last = null;
+    const queued = [];
+
+    function reset(keys) {
+      for (const k of keys) {
+        known.add(k);
+        old.add(k);
+      }
+      pending = null;
+    }
+
+    function finish(key, t, st, j) {
+      st.done = true;
+      if (pending === key) pending = null;
+      const flat = clean(st.text);
+      if (last && last.key !== key && !last.alive && last.flat === flat && t - last.t <= o.sameMs) {
+        last.key = key;
+        last.alive = true;
+        return null;
+      }
+      last = { key, flat, t, alive: true };
+      return { word: j.word, text: st.text, t };
+    }
+
+    function update(t, keys, textOf) {
+      const list = Array.from(keys);
+      if (last) {
+        last.alive = list.includes(last.key);
+        if (last.alive) {
+          last.flat = clean(textOf(last.key));
+          last.t = t;
+        }
+      }
+      const fresh = list.filter((k) => !known.has(k));
+      for (const k of fresh) known.add(k);
+      if (fresh.length >= 2) for (const k of fresh) old.add(k);
+      const key = list.length ? list[list.length - 1] : null;
+      let ended = null;
+      if (pending && pending !== key) {
+        const pk = pending;
+        const pst = state.get(pk);
+        pending = null;
+        if (pst && !pst.done && list.includes(pk)) {
+          pst.text = String(textOf(pk) == null ? '' : textOf(pk));
+          const j = judge(pst.text, true);
+          if (j.kind === 'hit') ended = finish(pk, t, pst, j);
+        }
+      }
+      const hit = latest(t, key, textOf);
+      if (ended && hit) queued.push(hit);
+      return ended || hit;
+    }
+
+    function latest(t, key, textOf) {
+      if (key === null || old.has(key)) return null;
+      let st = state.get(key);
+      if (!st) {
+        st = { text: null, since: t, done: false };
+        state.set(key, st);
+      }
+      if (st.done) return null;
+      const text = String(textOf(key) == null ? '' : textOf(key));
+      if (text === st.text) return null;
+      st.text = text;
+      st.since = t;
+      const j = judge(text, false);
+      if (j.kind === 'hit') return finish(key, t, st, j);
+      pending = j.kind === 'wait' ? key : null;
+      return null;
+    }
+
+    function poll(t) {
+      if (queued.length) return queued.shift();
+      if (!pending) return null;
+      const st = state.get(pending);
+      if (!st || st.done || t - st.since < o.settleMs) return null;
+      const key = pending;
+      pending = null;
+      const j = judge(st.text, true);
+      return j.kind === 'hit' ? finish(key, t, st, j) : null;
+    }
+
+    return {
+      options: o,
+      reset,
+      update,
+      poll,
+      get dueAt() {
+        if (queued.length) return queued[0].t;
+        const st = pending && state.get(pending);
+        return st ? st.since + o.settleMs : null;
+      },
+    };
+  }
+
+  function start(opts) {
+    const o = opts || {};
+    const doc = o.doc || document;
+    const now = o.now || (() => performance.now());
+    const machine = createMachine(o.options);
+    const users = (log) => (log ? Array.from(log.querySelectorAll(USER)) : []);
+    const textOf = (el) => el.textContent || '';
+    let timer = null;
+    let stopped = false;
+
+    const emit = (hit) => {
+      if (!hit || !o.onHit) return;
+      try {
+        o.onHit(hit);
+      } catch (e) {
+        if (o.onError) o.onError(e);
+      }
+    };
+    const arm = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      const at = machine.dueAt;
+      if (stopped || at === null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (stopped) return;
+        emit(machine.poll(now()));
+        arm();
+      }, Math.max(0, at - now()));
+    };
+    const scan = () => {
+      if (stopped) return;
+      emit(machine.update(now(), users(doc.querySelector(LOG)), textOf));
+      arm();
+    };
+
+    machine.reset(users(doc.querySelector(LOG)));
+    const mo = new MutationObserver(scan);
+    mo.observe(doc.documentElement, { childList: true, subtree: true, characterData: true });
+    return {
+      machine,
+      stop() {
+        stopped = true;
+        mo.disconnect();
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+      },
+    };
+  }
+
+  return { LOG, USER, DEFAULTS, clean, judge, createMachine, start };
+})();
+const Photo = (() => {
+  'use strict';
+
+  const LOG = '[role="log"][aria-label="チャットメッセージ"]';
+  const USER_IMG = '[data-message-role="user"] img';
+  const SEND = Object.freeze(['送信', 'Send']);
+  const DEFAULTS = Object.freeze({
+    long: 1280,
+    short: 960,
+    quality: 0.85,
+    raise: Object.freeze({ width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 15 } }),
+    frameWaitMs: 1200,
+    landMs: 15000,
+    tries: 2,
+    pollMs: 100,
+    constraintMs: 3000,
+    encodeMs: 5000,
+  });
+
+  const msg = (e) => (e && e.message ? e.message : String(e));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const now = () => performance.now();
+  function within(p, ms, what) {
+    let id = null;
+    const late = new Promise((_, rej) => {
+      id = setTimeout(() => {
+        const e = new Error(what + ' が ' + ms + 'ms で終わらない');
+        e.code = 'timeout';
+        rej(e);
+      }, ms);
+    });
+    return Promise.race([Promise.resolve(p).finally(() => clearTimeout(id)), late]);
+  }
+
+  function fit(w, h, opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    if (!(w > 0 && h > 0)) return null;
+    const portrait = h >= w;
+    const bw = portrait ? o.short : o.long;
+    const bh = portrait ? o.long : o.short;
+    const k = Math.min(1, bw / w, bh / h);
+    return { width: Math.max(1, Math.round(w * k)), height: Math.max(1, Math.round(h * k)) };
+  }
+
+  function sizeOf(src) {
+    if (!src) return [0, 0];
+    if (typeof src.videoWidth === 'number') return [src.videoWidth, src.videoHeight];
+    if (typeof src.naturalWidth === 'number') return [src.naturalWidth, src.naturalHeight];
+    return [src.width || 0, src.height || 0];
+  }
+
+  async function biggerFrame(v, area, ms) {
+    const end = now() + ms;
+    while (now() < end) {
+      const [w, h] = sizeOf(v);
+      if (w * h > area) break;
+      await sleep(50);
+    }
+    if (typeof v.requestVideoFrameCallback === 'function') {
+      await new Promise((r) => {
+        const id = setTimeout(r, 300);
+        v.requestVideoFrameCallback(() => {
+          clearTimeout(id);
+          r();
+        });
+      });
+    }
+  }
+
+  async function grab(cam, opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const src = cam && cam.video ? cam.video : cam;
+    if (!src) throw new Error('カメラが無い');
+    const stream = cam && cam.video ? cam.stream : null;
+    const tracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
+    const track = tracks[0] || null;
+    const out = { raised: false, restored: null };
+    let before = null;
+    let late = false;
+    if (o.raise && track && track.readyState === 'live' && typeof track.applyConstraints === 'function') {
+      before = typeof track.getConstraints === 'function' ? track.getConstraints() : {};
+      const [w0, h0] = sizeOf(src);
+      try {
+        await within(track.applyConstraints(Object.assign({}, before, o.raise)), o.constraintMs, 'applyConstraints');
+        out.raised = true;
+      } catch (e) {
+        out.raiseError = msg(e);
+        late = e && e.code === 'timeout';
+      }
+      if (out.raised) await biggerFrame(src, w0 * h0, o.frameWaitMs);
+    }
+    const canvas = document.createElement('canvas');
+    try {
+      const [w, h] = sizeOf(src);
+      const f = fit(w, h, o);
+      if (!f || (typeof src.readyState === 'number' && src.readyState < 2)) {
+        const e = new Error('コマが無い（' + w + '×' + h + '）');
+        e.code = 'no-frame';
+        throw e;
+      }
+      canvas.width = f.width;
+      canvas.height = f.height;
+      canvas.getContext('2d').drawImage(src, 0, 0, f.width, f.height);
+      const blob = await within(new Promise((res, rej) =>
+        canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', o.quality)), o.encodeMs, 'toBlob');
+      return Object.assign(out, { blob, width: f.width, height: f.height });
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+      if (out.raised || late) {
+        try {
+          await within(track.applyConstraints(before), o.constraintMs, 'applyConstraints');
+          out.restored = true;
+        } catch (e) {
+          out.restored = false;
+          out.restoreError = msg(e);
+        }
+      }
+    }
+  }
+
+  const labelOf = (b) => (b.getAttribute('aria-label') || '').trim();
+  const formOf = (el) => el.form || (el.closest && el.closest('form')) || null;
+
+  function parts(doc) {
+    const inputs = Array.from(doc.querySelectorAll('input[type="file"]')).filter((i) => !i.accept || /image/.test(i.accept));
+    const sends = Array.from(doc.querySelectorAll('button[aria-label]')).filter((b) => SEND.includes(labelOf(b)));
+    if (inputs.length === 0) return { input: null, send: null, why: 'no-input' };
+    if (sends.length === 0) return { input: null, send: null, why: 'no-send' };
+    const paired = inputs.find((i) => formOf(i) && sends.some((b) => formOf(b) === formOf(i)));
+    const input = paired || inputs[0];
+    const mates = sends.filter((b) => formOf(input) && formOf(b) === formOf(input));
+    if (mates.length === 1) return { input, send: mates[0], why: null };
+    if (sends.length === 1) return { input, send: sends[0], why: null };
+    return { input: null, send: null, why: 'many-send:' + sends.length };
+  }
+
+  const canPress = (b) => !!b && b.isConnected && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+  const userImgs = (doc) => {
+    const log = doc.querySelector(LOG);
+    return log ? Array.from(log.querySelectorAll(USER_IMG)) : [];
+  };
+
+  function put(input, blob) {
+    const dt = new DataTransfer();
+    dt.items.add(new File([blob], 'photo_' + Date.now() + '.jpg', { type: 'image/jpeg' }));
+    input.files = dt.files;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function empty(input) {
+    if (input && input.files && input.files.length > 0) input.files = new DataTransfer().files;
+  }
+
+  async function until(fn, end, pollMs) {
+    for (;;) {
+      const v = fn();
+      if (v || now() >= end) return v;
+      await sleep(pollMs);
+    }
+  }
+
+  async function send(doc, blob, opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const t0 = now();
+    const base = new Set(userImgs(doc));
+    const landed = () => {
+      if (clicks === 0) return false;
+      const list = userImgs(doc);
+      return list.length > base.size && list.some((i) => !base.has(i));
+    };
+    const done = (ok, why, extra) => Object.assign({ ok, why, tries, clicks, ms: Math.round(now() - t0) }, extra || {});
+    let tries = 0;
+    let clicks = 0;
+    let input = null;
+    try {
+      while (tries < o.tries) {
+        const p = parts(doc);
+        if (p.why) return done(false, p.why);
+        input = p.input;
+        tries++;
+        if (tries === 1 || (clicks === 0 && !canPress(p.send))) put(p.input, blob);
+        const ready = await until(() => landed() || canPress(p.send), now() + o.landMs, o.pollMs);
+        if (landed()) return done(true, 'landed');
+        if (!ready) continue;
+        p.send.click();
+        clicks++;
+        if (await until(landed, now() + o.landMs, o.pollMs)) return done(true, 'landed');
+      }
+      return done(false, 'timeout');
+    } finally {
+      empty(input);
+    }
+  }
+
+  let busy = false;
+
+  async function shoot(opts) {
+    const o = opts || {};
+    if (busy) return { ok: false, why: 'busy', tries: 0, clicks: 0 };
+    busy = true;
+    try {
+      let g;
+      try {
+        g = await grab(o.camera, o);
+      } catch (e) {
+        return { ok: false, why: e && e.code === 'no-frame' ? 'no-frame' : 'grab', error: msg(e), tries: 0, clicks: 0 };
+      }
+      const info = { width: g.width, height: g.height, bytes: g.blob.size, raised: g.raised, restored: g.restored };
+      if (g.raiseError) info.raiseError = g.raiseError;
+      if (g.restoreError) info.restoreError = g.restoreError;
+      const r = await send(o.doc || document, g.blob, o);
+      return Object.assign(r, info);
+    } finally {
+      busy = false;
+    }
+  }
+
+  return { DEFAULTS, LOG, SEND, fit, grab, parts, send, shoot };
+})();
+const Chime = (() => {
+  'use strict';
+
+  const NOTES = Object.freeze([
+    Object.freeze({ freq: 1318.51, at: 0, dur: 0.18 }),
+    Object.freeze({ freq: 1046.5, at: 0.15, dur: 0.6 }),
+  ]);
+  const DEFAULTS = Object.freeze({ volume: 0.25, resumeMs: 1000 });
+
+  let ctx = null;
+
+  const msg = (e) => (e && e.message ? e.message : String(e));
+
+  function within(p, ms) {
+    let id = null;
+    const late = new Promise((r) => {
+      id = setTimeout(r, ms);
+    });
+    return Promise.race([Promise.resolve(p).finally(() => clearTimeout(id)), late]);
+  }
+
+  async function play(opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const AC = o.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (typeof AC !== 'function') return { ok: false, why: 'no-audio', notes: 0 };
+    try {
+      if (!ctx || ctx.state === 'closed' || (o.AudioContext && !(ctx instanceof o.AudioContext))) ctx = new AC();
+      if (ctx.state !== 'running' && typeof ctx.resume === 'function') {
+        try {
+          await within(ctx.resume(), o.resumeMs);
+        } catch (e) {
+        }
+      }
+      if (ctx.state !== 'running') return { ok: false, why: String(ctx.state || 'not-running'), notes: 0 };
+      const t0 = ctx.currentTime + 0.02;
+      for (const n of NOTES) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, t0 + n.at);
+        gain.gain.setValueAtTime(0.0001, t0 + n.at);
+        gain.gain.exponentialRampToValueAtTime(o.volume, t0 + n.at + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + n.at + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0 + n.at);
+        osc.stop(t0 + n.at + n.dur + 0.05);
+      }
+      return { ok: true, why: 'played', notes: NOTES.length };
+    } catch (e) {
+      return { ok: false, why: 'error', error: msg(e), notes: 0 };
+    }
+  }
+
+  return { NOTES, DEFAULTS, play };
+})();
+const Overlay = (() => {
+  'use strict';
+
+  const ID = 'ipad-frame-photo';
+  const DEFAULTS = Object.freeze({ ms: 2000, loadMs: 1000 });
+  const STYLE = [
+    ['position', 'fixed'],
+    ['left', '50%'],
+    ['top', '45%'],
+    ['transform', 'translate(-50%, -50%)'],
+    ['max-width', '80vw'],
+    ['max-height', '70vh'],
+    ['margin', '0'],
+    ['padding', '0'],
+    ['border', '6px solid #fff'],
+    ['border-radius', '12px'],
+    ['box-shadow', '0 4px 24px rgba(0, 0, 0, 0.5)'],
+    ['background', '#000'],
+    ['z-index', '2147483646'],
+    ['pointer-events', 'none'],
+    ['visibility', 'visible'],
+    ['opacity', '1'],
+  ];
+
+  let current = null;
+
+  function clear(urlApi, clearT) {
+    const c = current;
+    if (!c) return;
+    current = null;
+    if (c.timer !== null) clearT(c.timer);
+    if (c.cap !== null) clearT(c.cap);
+    c.img.removeAttribute('src');
+    c.img.remove();
+    try {
+      urlApi.revokeObjectURL(c.url);
+    } catch (e) {
+    }
+    c.done();
+  }
+
+  function show(blob, opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const doc = o.doc || globalThis.document;
+    const urlApi = o.URL || globalThis.URL;
+    const setT = o.setTimeout || setTimeout;
+    const clearT = o.clearTimeout || clearTimeout;
+    if (!blob) return { shown: false, why: 'no-photo', hidden: Promise.resolve() };
+    if (!doc || !doc.documentElement || typeof doc.createElement !== 'function') {
+      return { shown: false, why: 'no-document', hidden: Promise.resolve() };
+    }
+    if (!urlApi || typeof urlApi.createObjectURL !== 'function') return { shown: false, why: 'no-url', hidden: Promise.resolve() };
+    clear(urlApi, clearT);
+    const img = doc.createElement('img');
+    img.id = ID;
+    img.alt = '';
+    img.setAttribute('aria-hidden', 'true');
+    for (const [k, v] of STYLE) img.style.setProperty(k, v, 'important');
+    const url = urlApi.createObjectURL(blob);
+    img.src = url;
+    let done;
+    const hidden = new Promise((r) => {
+      done = r;
+    });
+    const c = { img, url, timer: null, cap: null, done };
+    current = c;
+    doc.documentElement.appendChild(img);
+    let armed = false;
+    const arm = () => {
+      if (armed || current !== c) return;
+      armed = true;
+      if (c.cap !== null) clearT(c.cap);
+      c.cap = null;
+      c.timer = setT(() => {
+        c.timer = null;
+        if (current === c) clear(urlApi, clearT);
+      }, o.ms);
+    };
+    if (typeof img.decode === 'function') {
+      c.cap = setT(arm, o.loadMs);
+      img.decode().then(arm, arm);
+    } else arm();
+    return { shown: true, why: 'shown', hidden };
+  }
+
+  return { ID, DEFAULTS, show };
+})();
+const Heartbeat = (() => {
+  'use strict';
+
+  const DEFAULTS = Object.freeze({ everyMs: 300000, timeoutMs: 15000, retryMs: 15000 });
+
+  function target(url, kind) {
+    if (typeof url !== 'string' || url === '') return null;
+    let u;
+    try {
+      u = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    if (kind === 'fail') u.pathname = u.pathname.replace(/\/+$/, '') + '/fail';
+    return u.href;
+  }
+
+  function start(opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const rec = { sent: 0, skipped: 0, last: null, why: null };
+    const nop = { record: rec, beat: async () => null, stop() {} };
+    if (!target(o.url, 'ok')) {
+      rec.why = 'no-url';
+      return nop;
+    }
+    const send = o.fetch || (globalThis.fetch ? globalThis.fetch.bind(globalThis) : null);
+    if (typeof send !== 'function') {
+      rec.why = 'no-fetch';
+      return nop;
+    }
+    const setI = o.setInterval || setInterval;
+    const clearI = o.clearInterval || clearInterval;
+    const setT = o.setTimeout || setTimeout;
+    const clearT = o.clearTimeout || clearTimeout;
+    let retry = null;
+    const now = o.now || (() => Date.now());
+    let stopped = false;
+
+    async function beat() {
+      if (stopped) return null;
+      let s;
+      try {
+        s = o.status();
+      } catch (e) {
+        s = { send: 'fail', why: 'status-threw' };
+      }
+      const kind = s && (s.send === 'ok' || s.send === 'fail') ? s.send : 'skip';
+      const why = String((s && s.why) || kind).slice(0, 80);
+      const at = now();
+      if (kind === 'skip') {
+        rec.skipped++;
+        rec.last = { at, send: 'skip', why };
+        if (s && s.retry === true && o.retryMs > 0 && retry === null) {
+          retry = setT(() => {
+            retry = null;
+            beat();
+          }, o.retryMs);
+        }
+        return rec.last;
+      }
+      rec.sent++;
+      const last = { at, send: kind, why, status: null };
+      rec.last = last;
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), o.timeoutMs) : null;
+      try {
+        const r = await send(target(o.url, kind), {
+          method: 'POST',
+          body: why,
+          credentials: 'omit',
+          cache: 'no-store',
+          keepalive: true,
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        last.status = r && typeof r.status === 'number' ? r.status : 'none';
+      } catch (e) {
+        last.status = 'error';
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+      return last;
+    }
+
+    beat();
+    const id = setI(beat, o.everyMs);
+    return {
+      record: rec,
+      beat,
+      stop() {
+        stopped = true;
+        clearI(id);
+        if (retry !== null) clearT(retry);
+        retry = null;
+      },
+    };
+  }
+
+  return { DEFAULTS, target, start };
+})();
+const Lifecycle = (() => {
+  'use strict';
+
+  const DEFAULTS = Object.freeze({
+    tickMs: 1000,
+    callWaitMs: 20000,
+    graceMs: 60000,
+    nearRetryMs: 60000,
+  });
+  const FIRED_KEY = 'ipad-frame-js:fired';
+  const MAX_LIST = 50;
+
+  const msg = (e) => (e && e.message ? e.message : String(e));
+  const pad = (n) => String(n).padStart(2, '0');
+
+  function parseTimes(list) {
+    const mins = [];
+    const bad = [];
+    for (const s of Array.isArray(list) ? list : []) {
+      const m = typeof s === 'string' ? /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s.trim()) : null;
+      if (!m) {
+        bad.push(String(s));
+        continue;
+      }
+      const v = Number(m[1]) * 60 + Number(m[2]);
+      if (!mins.includes(v)) mins.push(v);
+    }
+    if (list !== undefined && list !== null && !Array.isArray(list)) bad.push(String(list));
+    return { mins, bad };
+  }
+
+  function dueKey(wall, mins, graceMs) {
+    const d = new Date(wall);
+    for (const back of [0, 1]) {
+      for (const m of mins) {
+        const at = new Date(d.getFullYear(), d.getMonth(), d.getDate() - back, Math.floor(m / 60), m % 60, 0, 0);
+        const t = at.getTime();
+        if (wall >= t && wall - t < graceMs) {
+          return at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + ' ' + pad(at.getHours()) + ':' + pad(at.getMinutes());
+        }
+      }
+    }
+    return null;
+  }
+
+  function createMachine(opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const sched = parseTimes(o.times);
+    const store = o.fired || null;
+    const fired = new Set();
+    if (store) {
+      try {
+        for (const k of store.load() || []) fired.add(String(k));
+      } catch (e) {
+      }
+    }
+    let state = 'wait';
+    let logged = false;
+    let pressedAt = null;
+    let curtain = null;
+    let near = false;
+    let nearDone = false;
+    let nearTry = -Infinity;
+    let noted = null;
+
+    function curtainActs(acts) {
+      const want = state === 'wait' && logged && pressedAt === null;
+      if (want !== curtain) {
+        curtain = want;
+        acts.push(want ? 'curtain:show' : 'curtain:hide');
+      }
+      return acts;
+    }
+
+    function remember(key) {
+      fired.add(key);
+      if (!store) return;
+      try {
+        store.save(Array.from(fired).slice(-20));
+      } catch (e) {
+      }
+    }
+
+    function observe(t, wall, view) {
+      if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
+      const acts = [];
+      logged = !!(view && view.logged);
+      const inCall = !!(view && view.inCall);
+      if (inCall && state === 'wait') {
+        state = 'call';
+        pressedAt = null;
+        nearDone = true;
+        acts.push('call:start');
+      } else if (!inCall && state === 'call') {
+        state = 'wait';
+        acts.push('call:end');
+      }
+      if (state === 'wait' && pressedAt !== null && t - pressedAt >= o.callWaitMs) {
+        pressedAt = null;
+        acts.push('press:late');
+      }
+      const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
+      if (key && !fired.has(key)) {
+        if (state === 'call') {
+          remember(key);
+          acts.push('skip:time:in-call');
+        } else if (!logged || pressedAt !== null) {
+          const why = !logged ? 'logged-out' : 'pressing';
+          if (noted !== key + ' ' + why) {
+            noted = key + ' ' + why;
+            acts.push('skip:time:' + why);
+          }
+        } else {
+          remember(key);
+          pressedAt = t;
+          acts.push('press:time');
+        }
+      }
+      if (state === 'wait' && logged && pressedAt === null && near && !nearDone && t - nearTry >= o.nearRetryMs) {
+        pressedAt = t;
+        nearTry = t;
+        acts.push('press:near');
+      }
+      return curtainActs(acts);
+    }
+
+    function lift(t) {
+      const acts = [];
+      near = true;
+      nearDone = state === 'call';
+      if (state === 'wait' && logged && pressedAt === null) {
+        pressedAt = t;
+        nearTry = t;
+        acts.push('press:near');
+      }
+      return curtainActs(acts);
+    }
+
+    function lower() {
+      near = false;
+      return curtainActs([]);
+    }
+
+    function pressFailed() {
+      if (state === 'wait') pressedAt = null;
+      return curtainActs([]);
+    }
+
+    return {
+      options: o,
+      bad: sched.bad,
+      times: sched.mins,
+      observe,
+      lift,
+      lower,
+      pressFailed,
+      get state() {
+        return state;
+      },
+      get pressing() {
+        return pressedAt !== null;
+      },
+    };
+  }
+
+  function beatStatus(v) {
+    const p = v || {};
+    const why = typeof p.why === 'string' ? p.why : '';
+    if (p.kind === 'frame' || p.kind === 'skip' || !p.kind) return { send: 'skip', why: 'not-top' };
+    if (why.startsWith('loop:')) return { send: 'fail', why };
+    if (p.kind !== 'muse') return { send: 'skip', why: p.kind };
+    if (!p.logged) return { send: 'skip', why: 'logged-out', retry: true };
+    if (p.fault) return { send: 'fail', why: p.fault };
+    return { send: 'ok', why: p.state ? 'ok ' + p.state : 'ok' };
+  }
+
+  function drain(acts, step) {
+    const queue = Array.isArray(acts) ? acts.slice() : [];
+    while (queue.length) {
+      const more = step(queue.shift());
+      if (Array.isArray(more)) queue.push(...more);
+    }
+  }
+
+  function push(list, item) {
+    list.push(item);
+    if (list.length > MAX_LIST) list.shift();
+  }
+
+  function sessionFired(g) {
+    let s = null;
+    try {
+      s = g.sessionStorage || null;
+    } catch (e) {
+      s = null;
+    }
+    if (!s) return null;
+    return {
+      load: () => JSON.parse(s.getItem(FIRED_KEY) || '[]'),
+      save: (a) => s.setItem(FIRED_KEY, JSON.stringify(a)),
+    };
+  }
+
+  function start(frame, extra) {
+    const g = globalThis;
+    const doc = g.document;
+    if (!doc || !doc.documentElement || typeof doc.querySelectorAll !== 'function' || typeof g.MutationObserver !== 'function' ||
+      !g.location || typeof g.setInterval !== 'function') return null;
+    if (g.__FRAME_LIFE__) return g.__FRAME_LIFE__;
+    const cfg = (frame && frame.config) || {};
+    const x = extra || {};
+    const rec = {
+      version: frame ? frame.version : null,
+      kind: null,
+      state: null,
+      presence: 'off',
+      presses: [],
+      shots: [],
+      chimes: [],
+      overlays: 0,
+      heartbeat: null,
+      errors: [],
+    };
+    g.__FRAME_LIFE__ = rec;
+    const err = (where, e) => push(rec.errors, where + ': ' + msg(e));
+
+    const lock = Lockdown.start({ css: typeof x.css === 'string' ? x.css : '', home: cfg.home, museHosts: cfg.museHosts, loginHosts: cfg.loginHosts });
+    const kindNow = () => (lock.decision ? lock.decision.kind : null);
+    rec.kind = kindNow();
+    if (rec.kind === 'muse') rec.state = 'wait';
+    const view = () => {
+      const r = Call.find(doc).reason;
+      return { logged: r !== 'none', inCall: r === 'in-call' };
+    };
+    let fault = null;
+    const beat = Heartbeat.start({
+      url: cfg.ping,
+      status: () =>
+        beatStatus({ kind: kindNow(), why: lock.decision ? lock.decision.why : '', logged: kindNow() === 'muse' && view().logged, fault, state: rec.state }),
+    });
+    rec.heartbeat = beat.record;
+    if (rec.kind !== 'muse') return rec;
+
+    const root = doc.documentElement;
+    const curtain = Curtain.create(doc);
+    const machine = createMachine({ times: cfg.times, fired: sessionFired(g) });
+    if (machine.bad.length) err('times', '読めない時刻 ' + machine.bad.join('・'));
+    const now = () => g.performance.now();
+    let presence = null;
+    let camera = null;
+    let listen = null;
+    let busy = false;
+    rec.state = 'wait';
+    root.dataset.frameState = 'wait';
+
+    async function shootFlow(hit) {
+      const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
+      push(rec.shots, shot);
+      if (!camera) {
+        shot.why = 'no-camera';
+        return;
+      }
+      if (busy) {
+        shot.why = 'busy';
+        return;
+      }
+      busy = true;
+      try {
+        let got;
+        try {
+          got = await Photo.grab(camera);
+        } catch (e) {
+          shot.why = e && e.code === 'no-frame' ? 'no-frame' : 'grab';
+          err('photo', e);
+          return;
+        }
+        shot.width = got.width;
+        shot.height = got.height;
+        if (rec.state !== 'call') {
+          shot.why = 'ended';
+          return;
+        }
+        const r = await Photo.send(doc, got.blob);
+        shot.ok = r.ok;
+        shot.why = r.why;
+        shot.tries = r.tries;
+        shot.clicks = r.clicks;
+        if (r.ok && rec.state === 'call') {
+          Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
+          if (Overlay.show(got.blob, { doc }).shown) rec.overlays++;
+        }
+      } catch (e) {
+        shot.why = 'error';
+        err('photo', e);
+      } finally {
+        busy = false;
+      }
+    }
+
+    function apply(acts) {
+      drain(acts, (a) => {
+        if (a === 'curtain:show') curtain.show();
+        else if (a === 'curtain:hide') curtain.hide();
+        else if (a === 'press:near' || a === 'press:time') {
+          const r = Call.press(doc);
+          push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
+          if (r !== 'ok') return machine.pressFailed(now());
+        } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
+        else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
+        else if (a === 'call:start') {
+          rec.state = 'call';
+          root.dataset.frameState = 'call';
+          if (presence) presence.setInCall(true);
+          if (!listen) {
+            try {
+              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit), onError: (e) => err('listen', e) });
+            } catch (e) {
+              err('listen', e);
+            }
+          }
+        } else if (a === 'call:end') {
+          rec.state = 'wait';
+          root.dataset.frameState = 'wait';
+          if (presence) presence.setInCall(false);
+          if (listen) listen.stop();
+          listen = null;
+        }
+        return null;
+      });
+    }
+
+    const tick = () => {
+      try {
+        apply(machine.observe(now(), Date.now(), view()));
+      } catch (e) {
+        err('tick', e);
+      }
+    };
+    tick();
+    g.setInterval(tick, machine.options.tickMs);
+    try {
+      new g.MutationObserver(tick).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled'] });
+    } catch (e) {
+      err('observer', e);
+    }
+
+    (async () => {
+      try {
+        camera = cfg.camera || (await Presence.openCamera());
+        presence = await Presence.start({
+          camera,
+          detector: cfg.detector,
+          baseUrl: cfg.baseUrl,
+          onLift: () => apply(machine.lift(now())),
+          onLower: () => apply(machine.lower(now())),
+          onError: (e) => err('presence', e),
+        });
+        rec.presence = 'on';
+        if (machine.state === 'call') presence.setInCall(true);
+      } catch (e) {
+        fault = 'presence';
+        rec.presence = 'failed';
+        err('presence', e);
+      }
+    })();
+    return rec;
+  }
+
+  return { DEFAULTS, FIRED_KEY, parseTimes, dueKey, createMachine, drain, beatStatus, start };
+})();
+const FRAME_CSS = "html[data-ipad-frame-lock][data-ipad-frame-call] {\n  -webkit-touch-callout: none !important;\n  -webkit-user-select: none !important;\n  user-select: none !important;\n  touch-action: none !important;\n}\nhtml[data-ipad-frame-call] body *:not([data-ipad-frame-surface]):not([data-ipad-frame-surface] *) {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-up] {\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  perspective: none !important;\n  transform-style: flat !important;\n  offset-path: none !important;\n  content-visibility: visible !important;\n  filter: none !important;\n  -webkit-backdrop-filter: none !important;\n  backdrop-filter: none !important;\n  contain: none !important;\n  container-type: normal !important;\n  will-change: auto !important;\n  clip-path: none !important;\n  -webkit-mask: none !important;\n  mask: none !important;\n  opacity: 1 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] {\n  position: fixed !important;\n  inset: 0 !important;\n  width: auto !important;\n  height: auto !important;\n  min-width: 0 !important;\n  min-height: 0 !important;\n  max-width: none !important;\n  max-height: none !important;\n  margin: 0 !important;\n  border-radius: 0 !important;\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  z-index: 2147483646 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] :is(button, [role=\"button\"]):not([data-ipad-frame-allow]),\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [role=\"status\"] {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] {\n  opacity: 1 !important;\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-allow] {\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\n";
+document.documentElement.dataset.frame = String(frame.version);
+Lifecycle.start(frame, { css: FRAME_CSS });

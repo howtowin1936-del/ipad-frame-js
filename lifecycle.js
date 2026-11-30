@@ -1,0 +1,370 @@
+const Lifecycle = (() => {
+  'use strict';
+
+  const DEFAULTS = Object.freeze({
+    tickMs: 1000,
+    callWaitMs: 20000,
+    graceMs: 60000,
+    nearRetryMs: 60000,
+  });
+  const FIRED_KEY = 'ipad-frame-js:fired';
+  const MAX_LIST = 50;
+
+  const msg = (e) => (e && e.message ? e.message : String(e));
+  const pad = (n) => String(n).padStart(2, '0');
+
+  function parseTimes(list) {
+    const mins = [];
+    const bad = [];
+    for (const s of Array.isArray(list) ? list : []) {
+      const m = typeof s === 'string' ? /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(s.trim()) : null;
+      if (!m) {
+        bad.push(String(s));
+        continue;
+      }
+      const v = Number(m[1]) * 60 + Number(m[2]);
+      if (!mins.includes(v)) mins.push(v);
+    }
+    if (list !== undefined && list !== null && !Array.isArray(list)) bad.push(String(list));
+    return { mins, bad };
+  }
+
+  function dueKey(wall, mins, graceMs) {
+    const d = new Date(wall);
+    for (const back of [0, 1]) {
+      for (const m of mins) {
+        const at = new Date(d.getFullYear(), d.getMonth(), d.getDate() - back, Math.floor(m / 60), m % 60, 0, 0);
+        const t = at.getTime();
+        if (wall >= t && wall - t < graceMs) {
+          return at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + ' ' + pad(at.getHours()) + ':' + pad(at.getMinutes());
+        }
+      }
+    }
+    return null;
+  }
+
+  function createMachine(opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const sched = parseTimes(o.times);
+    const store = o.fired || null;
+    const fired = new Set();
+    if (store) {
+      try {
+        for (const k of store.load() || []) fired.add(String(k));
+      } catch (e) {
+      }
+    }
+    let state = 'wait';
+    let logged = false;
+    let pressedAt = null;
+    let curtain = null;
+    let near = false;
+    let nearDone = false;
+    let nearTry = -Infinity;
+    let noted = null;
+
+    function curtainActs(acts) {
+      const want = state === 'wait' && logged && pressedAt === null;
+      if (want !== curtain) {
+        curtain = want;
+        acts.push(want ? 'curtain:show' : 'curtain:hide');
+      }
+      return acts;
+    }
+
+    function remember(key) {
+      fired.add(key);
+      if (!store) return;
+      try {
+        store.save(Array.from(fired).slice(-20));
+      } catch (e) {
+      }
+    }
+
+    function observe(t, wall, view) {
+      if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
+      const acts = [];
+      logged = !!(view && view.logged);
+      const inCall = !!(view && view.inCall);
+      if (inCall && state === 'wait') {
+        state = 'call';
+        pressedAt = null;
+        nearDone = true;
+        acts.push('call:start');
+      } else if (!inCall && state === 'call') {
+        state = 'wait';
+        acts.push('call:end');
+      }
+      if (state === 'wait' && pressedAt !== null && t - pressedAt >= o.callWaitMs) {
+        pressedAt = null;
+        acts.push('press:late');
+      }
+      const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
+      if (key && !fired.has(key)) {
+        if (state === 'call') {
+          remember(key);
+          acts.push('skip:time:in-call');
+        } else if (!logged || pressedAt !== null) {
+          const why = !logged ? 'logged-out' : 'pressing';
+          if (noted !== key + ' ' + why) {
+            noted = key + ' ' + why;
+            acts.push('skip:time:' + why);
+          }
+        } else {
+          remember(key);
+          pressedAt = t;
+          acts.push('press:time');
+        }
+      }
+      if (state === 'wait' && logged && pressedAt === null && near && !nearDone && t - nearTry >= o.nearRetryMs) {
+        pressedAt = t;
+        nearTry = t;
+        acts.push('press:near');
+      }
+      return curtainActs(acts);
+    }
+
+    function lift(t) {
+      const acts = [];
+      near = true;
+      nearDone = state === 'call';
+      if (state === 'wait' && logged && pressedAt === null) {
+        pressedAt = t;
+        nearTry = t;
+        acts.push('press:near');
+      }
+      return curtainActs(acts);
+    }
+
+    function lower() {
+      near = false;
+      return curtainActs([]);
+    }
+
+    function pressFailed() {
+      if (state === 'wait') pressedAt = null;
+      return curtainActs([]);
+    }
+
+    return {
+      options: o,
+      bad: sched.bad,
+      times: sched.mins,
+      observe,
+      lift,
+      lower,
+      pressFailed,
+      get state() {
+        return state;
+      },
+      get pressing() {
+        return pressedAt !== null;
+      },
+    };
+  }
+
+  function beatStatus(v) {
+    const p = v || {};
+    const why = typeof p.why === 'string' ? p.why : '';
+    if (p.kind === 'frame' || p.kind === 'skip' || !p.kind) return { send: 'skip', why: 'not-top' };
+    if (why.startsWith('loop:')) return { send: 'fail', why };
+    if (p.kind !== 'muse') return { send: 'skip', why: p.kind };
+    if (!p.logged) return { send: 'skip', why: 'logged-out', retry: true };
+    if (p.fault) return { send: 'fail', why: p.fault };
+    return { send: 'ok', why: p.state ? 'ok ' + p.state : 'ok' };
+  }
+
+  function drain(acts, step) {
+    const queue = Array.isArray(acts) ? acts.slice() : [];
+    while (queue.length) {
+      const more = step(queue.shift());
+      if (Array.isArray(more)) queue.push(...more);
+    }
+  }
+
+  function push(list, item) {
+    list.push(item);
+    if (list.length > MAX_LIST) list.shift();
+  }
+
+  function sessionFired(g) {
+    let s = null;
+    try {
+      s = g.sessionStorage || null;
+    } catch (e) {
+      s = null;
+    }
+    if (!s) return null;
+    return {
+      load: () => JSON.parse(s.getItem(FIRED_KEY) || '[]'),
+      save: (a) => s.setItem(FIRED_KEY, JSON.stringify(a)),
+    };
+  }
+
+  function start(frame, extra) {
+    const g = globalThis;
+    const doc = g.document;
+    if (!doc || !doc.documentElement || typeof doc.querySelectorAll !== 'function' || typeof g.MutationObserver !== 'function' ||
+      !g.location || typeof g.setInterval !== 'function') return null;
+    if (g.__FRAME_LIFE__) return g.__FRAME_LIFE__;
+    const cfg = (frame && frame.config) || {};
+    const x = extra || {};
+    const rec = {
+      version: frame ? frame.version : null,
+      kind: null,
+      state: null,
+      presence: 'off',
+      presses: [],
+      shots: [],
+      chimes: [],
+      overlays: 0,
+      heartbeat: null,
+      errors: [],
+    };
+    g.__FRAME_LIFE__ = rec;
+    const err = (where, e) => push(rec.errors, where + ': ' + msg(e));
+
+    const lock = Lockdown.start({ css: typeof x.css === 'string' ? x.css : '', home: cfg.home, museHosts: cfg.museHosts, loginHosts: cfg.loginHosts });
+    const kindNow = () => (lock.decision ? lock.decision.kind : null);
+    rec.kind = kindNow();
+    if (rec.kind === 'muse') rec.state = 'wait';
+    const view = () => {
+      const r = Call.find(doc).reason;
+      return { logged: r !== 'none', inCall: r === 'in-call' };
+    };
+    let fault = null;
+    const beat = Heartbeat.start({
+      url: cfg.ping,
+      status: () =>
+        beatStatus({ kind: kindNow(), why: lock.decision ? lock.decision.why : '', logged: kindNow() === 'muse' && view().logged, fault, state: rec.state }),
+    });
+    rec.heartbeat = beat.record;
+    if (rec.kind !== 'muse') return rec;
+
+    const root = doc.documentElement;
+    const curtain = Curtain.create(doc);
+    const machine = createMachine({ times: cfg.times, fired: sessionFired(g) });
+    if (machine.bad.length) err('times', '読めない時刻 ' + machine.bad.join('・'));
+    const now = () => g.performance.now();
+    let presence = null;
+    let camera = null;
+    let listen = null;
+    let busy = false;
+    rec.state = 'wait';
+    root.dataset.frameState = 'wait';
+
+    async function shootFlow(hit) {
+      const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
+      push(rec.shots, shot);
+      if (!camera) {
+        shot.why = 'no-camera';
+        return;
+      }
+      if (busy) {
+        shot.why = 'busy';
+        return;
+      }
+      busy = true;
+      try {
+        let got;
+        try {
+          got = await Photo.grab(camera);
+        } catch (e) {
+          shot.why = e && e.code === 'no-frame' ? 'no-frame' : 'grab';
+          err('photo', e);
+          return;
+        }
+        shot.width = got.width;
+        shot.height = got.height;
+        if (rec.state !== 'call') {
+          shot.why = 'ended';
+          return;
+        }
+        const r = await Photo.send(doc, got.blob);
+        shot.ok = r.ok;
+        shot.why = r.why;
+        shot.tries = r.tries;
+        shot.clicks = r.clicks;
+        if (r.ok && rec.state === 'call') {
+          Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
+          if (Overlay.show(got.blob, { doc }).shown) rec.overlays++;
+        }
+      } catch (e) {
+        shot.why = 'error';
+        err('photo', e);
+      } finally {
+        busy = false;
+      }
+    }
+
+    function apply(acts) {
+      drain(acts, (a) => {
+        if (a === 'curtain:show') curtain.show();
+        else if (a === 'curtain:hide') curtain.hide();
+        else if (a === 'press:near' || a === 'press:time') {
+          const r = Call.press(doc);
+          push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
+          if (r !== 'ok') return machine.pressFailed(now());
+        } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
+        else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
+        else if (a === 'call:start') {
+          rec.state = 'call';
+          root.dataset.frameState = 'call';
+          if (presence) presence.setInCall(true);
+          if (!listen) {
+            try {
+              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit), onError: (e) => err('listen', e) });
+            } catch (e) {
+              err('listen', e);
+            }
+          }
+        } else if (a === 'call:end') {
+          rec.state = 'wait';
+          root.dataset.frameState = 'wait';
+          if (presence) presence.setInCall(false);
+          if (listen) listen.stop();
+          listen = null;
+        }
+        return null;
+      });
+    }
+
+    const tick = () => {
+      try {
+        apply(machine.observe(now(), Date.now(), view()));
+      } catch (e) {
+        err('tick', e);
+      }
+    };
+    tick();
+    g.setInterval(tick, machine.options.tickMs);
+    try {
+      new g.MutationObserver(tick).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled'] });
+    } catch (e) {
+      err('observer', e);
+    }
+
+    (async () => {
+      try {
+        camera = cfg.camera || (await Presence.openCamera());
+        presence = await Presence.start({
+          camera,
+          detector: cfg.detector,
+          baseUrl: cfg.baseUrl,
+          onLift: () => apply(machine.lift(now())),
+          onLower: () => apply(machine.lower(now())),
+          onError: (e) => err('presence', e),
+        });
+        rec.presence = 'on';
+        if (machine.state === 'call') presence.setInCall(true);
+      } catch (e) {
+        fault = 'presence';
+        rec.presence = 'failed';
+        err('presence', e);
+      }
+    })();
+    return rec;
+  }
+
+  return { DEFAULTS, FIRED_KEY, parseTimes, dueKey, createMachine, drain, beatStatus, start };
+})();

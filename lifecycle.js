@@ -6,6 +6,7 @@ const Lifecycle = (() => {
     callWaitMs: 20000,
     graceMs: 60000,
     nearRetryMs: 60000,
+    ghostMs: 30000,
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
   const MAX_LIST = 50;
@@ -64,6 +65,9 @@ const Lifecycle = (() => {
     let nearTry = -Infinity;
     let noted = null;
     let pendingKey = null;
+    let ghostAt = null;
+    let ghostHung = false;
+    let stuck = false;
 
     function curtainActs(acts) {
       const want = state === 'wait' && (logged || pressedAt !== null);
@@ -88,15 +92,28 @@ const Lifecycle = (() => {
       const acts = [];
       logged = !!(view && view.logged);
       const inCall = !!(view && view.inCall);
-      if (inCall && state === 'wait') {
+      const live = inCall && (!view || view.live === undefined || !!view.live);
+      if (inCall && !live) {
+        if (ghostAt === null) ghostAt = t;
+      } else {
+        ghostAt = null;
+        ghostHung = false;
+        stuck = false;
+      }
+      const ghostLong = ghostAt !== null && t - ghostAt >= o.ghostMs;
+      if (live && state === 'wait') {
         state = 'call';
         pressedAt = null;
         nearDone = true;
         acts.push('call:start');
-      } else if (!inCall && state === 'call') {
+      } else if (state === 'call' && (!inCall || ghostLong)) {
         state = 'wait';
         acts.push('call:end');
       }
+      if (ghostLong && !ghostHung) {
+        ghostHung = true;
+        acts.push('call:hangup');
+      } else if (ghostHung && t - ghostAt >= 2 * o.ghostMs) stuck = true;
       if (state === 'wait' && pressedAt !== null && t - pressedAt >= o.callWaitMs) {
         pressedAt = null;
         acts.push('press:late');
@@ -106,8 +123,8 @@ const Lifecycle = (() => {
         if (state === 'call') {
           remember(key);
           acts.push('skip:time:in-call');
-        } else if (!logged || pressedAt !== null) {
-          const why = !logged ? 'logged-out' : 'pressing';
+        } else if (!logged || pressedAt !== null || inCall) {
+          const why = !logged ? 'logged-out' : pressedAt !== null ? 'pressing' : 'ghost';
           if (noted !== key + ' ' + why) {
             noted = key + ' ' + why;
             acts.push('skip:time:' + why);
@@ -169,11 +186,22 @@ const Lifecycle = (() => {
       get pressing() {
         return pressedAt !== null;
       },
+      get stuck() {
+        return stuck;
+      },
     };
   }
 
-  function faultOf(startFault, stalled) {
-    return startFault || (stalled ? 'camera' : null);
+  function endButtons(doc) {
+    const all = [];
+    for (const b of doc.querySelectorAll('button[aria-label]')) {
+      if (Call.IN_CALL.includes((b.getAttribute('aria-label') || '').trim())) all.push(b);
+    }
+    return { all, live: all.filter((b) => !b.closest('[aria-hidden="true"], [inert]')) };
+  }
+
+  function faultOf(startFault, stalled, stuck) {
+    return startFault || (stalled ? 'camera' : null) || (stuck ? 'call-stuck' : null);
   }
 
   function beatStatus(v) {
@@ -288,7 +316,7 @@ const Lifecycle = (() => {
     }
     const view = () => {
       const r = Call.find(doc).reason;
-      return { logged: r !== 'none', inCall: r === 'in-call' };
+      return { logged: r !== 'none', inCall: r === 'in-call', live: r === 'in-call' && endButtons(doc).live.length > 0 };
     };
     let fault = null;
     let stalled = false;
@@ -302,7 +330,12 @@ const Lifecycle = (() => {
 
     const root = doc.documentElement;
     const curtain = Curtain.create(doc);
-    const machine = createMachine({ times: cfg.times, fired: sessionFired(g) });
+    const mo = { times: cfg.times, fired: sessionFired(g) };
+    if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
+    const machine = createMachine(mo);
+    const setFault = () => {
+      rec.fault = faultOf(fault, stalled, machine.stuck);
+    };
     if (machine.bad.length) err('times', '読めない時刻 ' + machine.bad.join('・'));
     const now = () => g.performance.now();
     let presence = null;
@@ -390,9 +423,15 @@ const Lifecycle = (() => {
           if (presence) presence.setInCall(false);
           if (listen) listen.stop();
           listen = null;
+        } else if (a === 'call:hangup') {
+          const e = endButtons(doc);
+          const b = e.live.length === 0 ? e.all[0] : null;
+          if (b) b.click();
+          push(rec.presses, { at: Date.now(), why: 'ghost', result: b ? 'hangup' : e.live.length ? 'live' : 'none' });
         }
         return null;
       });
+      setFault();
       lock.hold(machine.pressing);
     }
 
@@ -423,14 +462,14 @@ const Lifecycle = (() => {
           onError: (e) => err('presence', e),
           onStall: (on) => {
             stalled = !!on;
-            rec.fault = faultOf(fault, stalled);
+            setFault();
           },
         });
         rec.presence = 'on';
         if (machine.state === 'call') presence.setInCall(true);
       } catch (e) {
         fault = 'presence';
-        rec.fault = faultOf(fault, stalled);
+        setFault();
         rec.presence = 'failed';
         err('presence', e);
       }
@@ -438,5 +477,5 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, parseTimes, dueKey, createMachine, drain, keepMarks, faultOf, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
 })();

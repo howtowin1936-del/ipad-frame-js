@@ -5,6 +5,10 @@ const Photo = (() => {
   const USER_IMG = '[data-message-role="user"] img';
   const SEND = Object.freeze(['送信', 'Send']);
   const DROP = Object.freeze(['添付ファイルを削除']);
+  const FIELD = 'メッセージ';
+  const USER = '[data-message-role="user"]';
+  const wrote = new Set();
+  const flat = (s) => String(s == null ? '' : s).normalize('NFKC').replace(/\s+/g, '');
   const DEFAULTS = Object.freeze({
     long: 1280,
     short: 960,
@@ -20,6 +24,8 @@ const Photo = (() => {
     constraintMs: 3000,
     encodeMs: 5000,
     dropMs: 3000,
+    text: null,
+    textWaitMs: 300,
   });
 
   const msg = (e) => (e && e.message ? e.message : String(e));
@@ -316,6 +322,23 @@ const Photo = (() => {
     if (input && input.files && input.files.length > 0) input.files = new DataTransfer().files;
   }
 
+  function fieldOf(doc) {
+    const log = doc.querySelector(LOG);
+    const all = Array.from(doc.querySelectorAll('textarea')).filter((t) => !(log && log.contains(t)));
+    const named = all.filter((t) => (t.getAttribute('aria-label') || '').trim() === FIELD);
+    if (named.length === 1) return named[0];
+    return named.length === 0 && all.length === 1 ? all[0] : null;
+  }
+
+  function write(field, text) {
+    const win = field.ownerDocument && field.ownerDocument.defaultView;
+    const T = (win && win.HTMLTextAreaElement) || globalThis.HTMLTextAreaElement;
+    const d = T ? Object.getOwnPropertyDescriptor(T.prototype, 'value') : null;
+    if (d && typeof d.set === 'function') d.set.call(field, text);
+    else field.value = text;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
   async function until(fn, end, pollMs) {
     for (;;) {
       const v = fn();
@@ -326,6 +349,16 @@ const Photo = (() => {
 
   async function send(doc, blob, opts) {
     const o = Object.assign({}, DEFAULTS, opts || {});
+    const want = typeof o.text === 'string' && o.text.trim() !== '' ? o.text : null;
+    let sentText = null;
+    let textWhy = null;
+    let textMs = null;
+    let textLanded = null;
+    const clearText = () => {
+      if (!want) return;
+      const f = fieldOf(doc);
+      if (f && f.value !== '' && wrote.has(f.value)) write(f, '');
+    };
     const t0 = now();
     const base = new Set(userImgs(doc));
     let tries = 0;
@@ -356,6 +389,7 @@ const Photo = (() => {
         input = p.input;
         tries++;
         if (tries === 1 || (clicks === 0 && !pressable())) {
+          clearText();
           const d = await drop(doc, o);
           dropped += d.pressed;
           left = d.left;
@@ -369,8 +403,33 @@ const Photo = (() => {
         if (!ready || typeof ready.click !== 'function') continue;
         const n = drops(doc).length;
         if (n > 1) return { ok: false, why: 'many-draft:' + n };
+        let b = ready;
+        if (want && clicks === 0) {
+          const tt = now();
+          const f = fieldOf(doc);
+          if (!f) textWhy = 'no-field';
+          else {
+            if (f.value !== want) {
+              wrote.add(want);
+              write(f, want);
+            }
+            await sleep(o.textWaitMs);
+            if (!(f.isConnected && f.value === want)) textWhy = 'not-taken';
+          }
+          b = await until(() => pressable() || many(), now() + o.landMs, o.pollMs);
+          if (many()) return { ok: false, why: sendWhy };
+          if (!b || typeof b.click !== 'function') continue;
+          const n2 = drops(doc).length;
+          if (n2 > 1) return { ok: false, why: 'many-draft:' + n2 };
+          if (n2 === 0) return { ok: false, why: 'draft-gone' };
+          const f2 = fieldOf(doc);
+          sentText = f2 && f2.value === want ? want : null;
+          if (sentText !== null) textWhy = null;
+          else if (textWhy === null) textWhy = 'not-taken';
+          textMs = Math.round(now() - tt);
+        }
         if (pressMs === null) pressMs = Math.round(now() - t0);
-        ready.click();
+        b.click();
         clicks++;
         if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
       }
@@ -381,13 +440,24 @@ const Photo = (() => {
       r = await attempt();
     } finally {
       empty(input);
+      clearText();
       if (puts > 0 && !(r && r.ok)) {
         const d = await drop(doc, o);
         dropped += d.pressed;
         left = d.left;
       }
     }
-    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, left > 0 ? { left } : {});
+    if (want && r && r.ok) {
+      const mine = userImgs(doc).filter((i) => !base.has(i));
+      const has = () => mine.some((i) => {
+        const u = i.closest(USER);
+        return !!u && flat(u.textContent).includes(flat(want));
+      });
+      textLanded = !!(await until(has, now() + o.textWaitMs, o.pollMs));
+    }
+    const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: sentText } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
+      textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {});
+    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, more);
   }
 
   let busy = false;

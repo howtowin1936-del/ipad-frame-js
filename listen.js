@@ -98,19 +98,20 @@ const Listen = (() => {
         return null;
       }
       last = { key, flat, t, alive: true };
-      return { word: j.word, text: st.text, t };
+      return Object.defineProperty({ word: j.word, text: st.text, t }, 'key', { value: key });
     }
 
-    function update(t, keys, textOf) {
-      const list = Array.from(keys);
+    function update(t, keys, textOf, skip) {
+      const all = Array.from(keys);
+      const list = typeof skip === 'function' ? all.filter((k) => !skip(k)) : all;
       if (last) {
-        last.alive = list.includes(last.key);
+        last.alive = all.includes(last.key);
         if (last.alive) {
           last.flat = clean(textOf(last.key));
           last.t = t;
         }
       }
-      const fresh = list.filter((k) => !known.has(k));
+      const fresh = all.filter((k) => !known.has(k));
       for (const k of fresh) known.add(k);
       if (fresh.length >= 2) for (const k of fresh) old.add(k);
       const key = list.length ? list[list.length - 1] : null;
@@ -172,6 +173,8 @@ const Listen = (() => {
     };
   }
 
+  const withPhoto = (el) => !!(el && typeof el.querySelector === 'function' && el.querySelector('img'));
+
   function start(opts) {
     const o = opts || {};
     const doc = o.doc || document;
@@ -204,7 +207,7 @@ const Listen = (() => {
     };
     const scan = () => {
       if (stopped) return;
-      emit(machine.update(now(), users(doc.querySelector(LOG)), textOf));
+      emit(machine.update(now(), users(doc.querySelector(LOG)), textOf, withPhoto));
       arm();
     };
 
@@ -222,5 +225,5 @@ const Listen = (() => {
     };
   }
 
-  return { LOG, USER, DEFAULTS, clean, judge, createMachine, start };
+  return { LOG, USER, DEFAULTS, clean, judge, withPhoto, createMachine, start };
 })();

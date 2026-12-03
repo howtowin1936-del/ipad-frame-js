@@ -795,19 +795,20 @@ const Listen = (() => {
         return null;
       }
       last = { key, flat, t, alive: true };
-      return { word: j.word, text: st.text, t };
+      return Object.defineProperty({ word: j.word, text: st.text, t }, 'key', { value: key });
     }
 
-    function update(t, keys, textOf) {
-      const list = Array.from(keys);
+    function update(t, keys, textOf, skip) {
+      const all = Array.from(keys);
+      const list = typeof skip === 'function' ? all.filter((k) => !skip(k)) : all;
       if (last) {
-        last.alive = list.includes(last.key);
+        last.alive = all.includes(last.key);
         if (last.alive) {
           last.flat = clean(textOf(last.key));
           last.t = t;
         }
       }
-      const fresh = list.filter((k) => !known.has(k));
+      const fresh = all.filter((k) => !known.has(k));
       for (const k of fresh) known.add(k);
       if (fresh.length >= 2) for (const k of fresh) old.add(k);
       const key = list.length ? list[list.length - 1] : null;
@@ -869,6 +870,8 @@ const Listen = (() => {
     };
   }
 
+  const withPhoto = (el) => !!(el && typeof el.querySelector === 'function' && el.querySelector('img'));
+
   function start(opts) {
     const o = opts || {};
     const doc = o.doc || document;
@@ -901,7 +904,7 @@ const Listen = (() => {
     };
     const scan = () => {
       if (stopped) return;
-      emit(machine.update(now(), users(doc.querySelector(LOG)), textOf));
+      emit(machine.update(now(), users(doc.querySelector(LOG)), textOf, withPhoto));
       arm();
     };
 
@@ -919,7 +922,7 @@ const Listen = (() => {
     };
   }
 
-  return { LOG, USER, DEFAULTS, clean, judge, createMachine, start };
+  return { LOG, USER, DEFAULTS, clean, judge, withPhoto, createMachine, start };
 })();
 const Photo = (() => {
   'use strict';
@@ -928,6 +931,10 @@ const Photo = (() => {
   const USER_IMG = '[data-message-role="user"] img';
   const SEND = Object.freeze(['送信', 'Send']);
   const DROP = Object.freeze(['添付ファイルを削除']);
+  const FIELD = 'メッセージ';
+  const USER = '[data-message-role="user"]';
+  const wrote = new Set();
+  const flat = (s) => String(s == null ? '' : s).normalize('NFKC').replace(/\s+/g, '');
   const DEFAULTS = Object.freeze({
     long: 1280,
     short: 960,
@@ -943,6 +950,8 @@ const Photo = (() => {
     constraintMs: 3000,
     encodeMs: 5000,
     dropMs: 3000,
+    text: null,
+    textWaitMs: 300,
   });
 
   const msg = (e) => (e && e.message ? e.message : String(e));
@@ -1239,6 +1248,23 @@ const Photo = (() => {
     if (input && input.files && input.files.length > 0) input.files = new DataTransfer().files;
   }
 
+  function fieldOf(doc) {
+    const log = doc.querySelector(LOG);
+    const all = Array.from(doc.querySelectorAll('textarea')).filter((t) => !(log && log.contains(t)));
+    const named = all.filter((t) => (t.getAttribute('aria-label') || '').trim() === FIELD);
+    if (named.length === 1) return named[0];
+    return named.length === 0 && all.length === 1 ? all[0] : null;
+  }
+
+  function write(field, text) {
+    const win = field.ownerDocument && field.ownerDocument.defaultView;
+    const T = (win && win.HTMLTextAreaElement) || globalThis.HTMLTextAreaElement;
+    const d = T ? Object.getOwnPropertyDescriptor(T.prototype, 'value') : null;
+    if (d && typeof d.set === 'function') d.set.call(field, text);
+    else field.value = text;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
   async function until(fn, end, pollMs) {
     for (;;) {
       const v = fn();
@@ -1249,6 +1275,16 @@ const Photo = (() => {
 
   async function send(doc, blob, opts) {
     const o = Object.assign({}, DEFAULTS, opts || {});
+    const want = typeof o.text === 'string' && o.text.trim() !== '' ? o.text : null;
+    let sentText = null;
+    let textWhy = null;
+    let textMs = null;
+    let textLanded = null;
+    const clearText = () => {
+      if (!want) return;
+      const f = fieldOf(doc);
+      if (f && f.value !== '' && wrote.has(f.value)) write(f, '');
+    };
     const t0 = now();
     const base = new Set(userImgs(doc));
     let tries = 0;
@@ -1279,6 +1315,7 @@ const Photo = (() => {
         input = p.input;
         tries++;
         if (tries === 1 || (clicks === 0 && !pressable())) {
+          clearText();
           const d = await drop(doc, o);
           dropped += d.pressed;
           left = d.left;
@@ -1292,8 +1329,33 @@ const Photo = (() => {
         if (!ready || typeof ready.click !== 'function') continue;
         const n = drops(doc).length;
         if (n > 1) return { ok: false, why: 'many-draft:' + n };
+        let b = ready;
+        if (want && clicks === 0) {
+          const tt = now();
+          const f = fieldOf(doc);
+          if (!f) textWhy = 'no-field';
+          else {
+            if (f.value !== want) {
+              wrote.add(want);
+              write(f, want);
+            }
+            await sleep(o.textWaitMs);
+            if (!(f.isConnected && f.value === want)) textWhy = 'not-taken';
+          }
+          b = await until(() => pressable() || many(), now() + o.landMs, o.pollMs);
+          if (many()) return { ok: false, why: sendWhy };
+          if (!b || typeof b.click !== 'function') continue;
+          const n2 = drops(doc).length;
+          if (n2 > 1) return { ok: false, why: 'many-draft:' + n2 };
+          if (n2 === 0) return { ok: false, why: 'draft-gone' };
+          const f2 = fieldOf(doc);
+          sentText = f2 && f2.value === want ? want : null;
+          if (sentText !== null) textWhy = null;
+          else if (textWhy === null) textWhy = 'not-taken';
+          textMs = Math.round(now() - tt);
+        }
         if (pressMs === null) pressMs = Math.round(now() - t0);
-        ready.click();
+        b.click();
         clicks++;
         if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
       }
@@ -1304,13 +1366,24 @@ const Photo = (() => {
       r = await attempt();
     } finally {
       empty(input);
+      clearText();
       if (puts > 0 && !(r && r.ok)) {
         const d = await drop(doc, o);
         dropped += d.pressed;
         left = d.left;
       }
     }
-    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, left > 0 ? { left } : {});
+    if (want && r && r.ok) {
+      const mine = userImgs(doc).filter((i) => !base.has(i));
+      const has = () => mine.some((i) => {
+        const u = i.closest(USER);
+        return !!u && flat(u.textContent).includes(flat(want));
+      });
+      textLanded = !!(await until(has, now() + o.textWaitMs, o.pollMs));
+    }
+    const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: sentText } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
+      textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {});
+    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, more);
   }
 
   let busy = false;
@@ -1596,6 +1669,10 @@ const Lifecycle = (() => {
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
   const SEND_POLL_MS = 25;
+  const TEXT = Object.freeze({ 'これ何': 'これ何？', '見て': '見て' });
+  const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
+  const SELF_MS = 5000;
+  const SELF_WAIT_MS = 1000;
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -1874,6 +1951,7 @@ const Lifecycle = (() => {
       hold: 'off:wait',
       presses: [],
       shots: [],
+      selfSkips: 0,
       chimes: [],
       overlays: 0,
       heartbeat: null,
@@ -1971,8 +2049,17 @@ const Lifecycle = (() => {
       );
     }
 
+    let self = null;
     async function shootFlow(hit) {
       const t0 = now();
+      if (self && (self.until === null || t0 <= self.until) && hit && hit.key && Listen.clean(hit.text).includes(self.flat)) {
+        const end = t0 + SELF_WAIT_MS;
+        while (!Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
+        if (Listen.withPhoto(hit.key)) {
+          rec.selfSkips++;
+          return;
+        }
+      }
       const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
       push(rec.shots, shot);
       if (!camera) {
@@ -2018,9 +2105,28 @@ const Lifecycle = (() => {
           return;
         }
         const ts = now();
-        const r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS });
+        const text = cfg.photoText === false ? null : textFor(hit && hit.word);
+        const mine = text ? { flat: Listen.clean(text), until: null } : null;
+        if (mine) self = mine;
+        let r = null;
+        try {
+          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text });
+        } finally {
+          if (mine && self === mine) {
+            if (r && r.clicks > 0) mine.until = now() + SELF_MS;
+            else self = null;
+          }
+        }
         shot.sendMs = Math.round(now() - ts);
         shot.pressMs = r.pressMs;
+        shot.text = typeof r.text === 'string' ? r.text : null;
+        if (typeof r.textMs === 'number') shot.textMs = r.textMs;
+        if (typeof r.textLanded === 'boolean') shot.textLanded = r.textLanded;
+        if (r.textWhy) {
+          shot.textWhy = r.textWhy;
+          err('photo', '字を付けられない（' + r.textWhy + '）・字の無いまま「送信」を押した');
+        }
+        if (r.textLanded === false && shot.text !== null) err('photo', '載った写真の吹き出しに字「' + shot.text + '」が無い');
         shot.ok = r.ok;
         shot.why = r.why;
         shot.tries = r.tries;
@@ -2128,7 +2234,7 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
 })();
 const FRAME_CSS = "html[data-ipad-frame-lock][data-ipad-frame-call] {\n  -webkit-touch-callout: none !important;\n  -webkit-user-select: none !important;\n  user-select: none !important;\n  touch-action: none !important;\n}\nhtml[data-ipad-frame-call] body *:not([data-ipad-frame-surface]):not([data-ipad-frame-surface] *) {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-up] {\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  perspective: none !important;\n  transform-style: flat !important;\n  offset-path: none !important;\n  content-visibility: visible !important;\n  filter: none !important;\n  -webkit-backdrop-filter: none !important;\n  backdrop-filter: none !important;\n  contain: none !important;\n  container-type: normal !important;\n  will-change: auto !important;\n  clip-path: none !important;\n  -webkit-mask: none !important;\n  mask: none !important;\n  opacity: 1 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] {\n  position: fixed !important;\n  inset: 0 !important;\n  width: auto !important;\n  height: auto !important;\n  min-width: 0 !important;\n  min-height: 0 !important;\n  max-width: none !important;\n  max-height: none !important;\n  margin: 0 !important;\n  border-radius: 0 !important;\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  z-index: 2147483646 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] :is(button, [role=\"button\"]):not([data-ipad-frame-allow]),\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [role=\"status\"] {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] {\n  opacity: 1 !important;\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-allow] {\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\n";
 document.documentElement.dataset.frame = String(frame.version);

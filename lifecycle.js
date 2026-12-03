@@ -13,6 +13,10 @@ const Lifecycle = (() => {
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
   const SEND_POLL_MS = 25;
+  const TEXT = Object.freeze({ 'これ何': 'これ何？', '見て': '見て' });
+  const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
+  const SELF_MS = 5000;
+  const SELF_WAIT_MS = 1000;
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -291,6 +295,7 @@ const Lifecycle = (() => {
       hold: 'off:wait',
       presses: [],
       shots: [],
+      selfSkips: 0,
       chimes: [],
       overlays: 0,
       heartbeat: null,
@@ -388,8 +393,17 @@ const Lifecycle = (() => {
       );
     }
 
+    let self = null;
     async function shootFlow(hit) {
       const t0 = now();
+      if (self && (self.until === null || t0 <= self.until) && hit && hit.key && Listen.clean(hit.text).includes(self.flat)) {
+        const end = t0 + SELF_WAIT_MS;
+        while (!Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
+        if (Listen.withPhoto(hit.key)) {
+          rec.selfSkips++;
+          return;
+        }
+      }
       const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
       push(rec.shots, shot);
       if (!camera) {
@@ -435,9 +449,28 @@ const Lifecycle = (() => {
           return;
         }
         const ts = now();
-        const r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS });
+        const text = cfg.photoText === false ? null : textFor(hit && hit.word);
+        const mine = text ? { flat: Listen.clean(text), until: null } : null;
+        if (mine) self = mine;
+        let r = null;
+        try {
+          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text });
+        } finally {
+          if (mine && self === mine) {
+            if (r && r.clicks > 0) mine.until = now() + SELF_MS;
+            else self = null;
+          }
+        }
         shot.sendMs = Math.round(now() - ts);
         shot.pressMs = r.pressMs;
+        shot.text = typeof r.text === 'string' ? r.text : null;
+        if (typeof r.textMs === 'number') shot.textMs = r.textMs;
+        if (typeof r.textLanded === 'boolean') shot.textLanded = r.textLanded;
+        if (r.textWhy) {
+          shot.textWhy = r.textWhy;
+          err('photo', '字を付けられない（' + r.textWhy + '）・字の無いまま「送信」を押した');
+        }
+        if (r.textLanded === false && shot.text !== null) err('photo', '載った写真の吹き出しに字「' + shot.text + '」が無い');
         shot.ok = r.ok;
         shot.why = r.why;
         shot.tries = r.tries;
@@ -545,5 +578,5 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
 })();

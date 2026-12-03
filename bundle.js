@@ -934,6 +934,9 @@ const Photo = (() => {
     quality: 0.85,
     raise: Object.freeze({ width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 15 } }),
     frameWaitMs: 1200,
+    settleMs: 3000,
+    settleRatio: 0.85,
+    settlePollMs: 100,
     landMs: 15000,
     tries: 2,
     pollMs: 100,
@@ -992,6 +995,39 @@ const Photo = (() => {
     }
   }
 
+  function light(src) {
+    const c = document.createElement('canvas');
+    try {
+      c.width = 32;
+      c.height = 32;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(src, 0, 0, 32, 32);
+      const d = g.getImageData(0, 0, 32, 32).data;
+      let s = 0;
+      for (let k = 0; k < d.length; k += 4) s += 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+      return s / (d.length / 4);
+    } catch (e) {
+      return null;
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
+
+  async function settle(src, out, o) {
+    const t0 = now();
+    if (typeof out.light0 !== 'number' || !(o.settleMs > 0)) return;
+    const goal = out.light0 * o.settleRatio;
+    const end = t0 + o.settleMs;
+    let l = light(src);
+    while ((l === null || l < goal) && now() < end) {
+      await sleep(o.settlePollMs);
+      l = light(src);
+    }
+    out.light1 = l;
+    out.settleMs = Math.round(now() - t0);
+  }
+
   async function grab(cam, opts) {
     const o = Object.assign({}, DEFAULTS, opts || {});
     const src = cam && cam.video ? cam.video : cam;
@@ -1003,6 +1039,7 @@ const Photo = (() => {
     let before = null;
     let late = false;
     if (o.raise && track && track.readyState === 'live' && typeof track.applyConstraints === 'function') {
+      out.light0 = light(src);
       before = typeof track.getConstraints === 'function' ? track.getConstraints() : {};
       const [w0, h0] = sizeOf(src);
       try {
@@ -1012,7 +1049,10 @@ const Photo = (() => {
         out.raiseError = msg(e);
         late = e && e.code === 'timeout';
       }
-      if (out.raised) await biggerFrame(src, w0 * h0, o.frameWaitMs);
+      if (out.raised) {
+        await biggerFrame(src, w0 * h0, o.frameWaitMs);
+        await settle(src, out, o);
+      }
     }
     const canvas = document.createElement('canvas');
     try {
@@ -1818,6 +1858,10 @@ const Lifecycle = (() => {
         }
         shot.width = got.width;
         shot.height = got.height;
+        if (typeof got.settleMs === 'number') {
+          shot.settleMs = got.settleMs;
+          shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));
+        }
         if (rec.state !== 'call') {
           shot.why = 'ended';
           return;
@@ -1833,8 +1877,8 @@ const Lifecycle = (() => {
           err('photo', '下書きが ' + r.left + ' 枚残った（' + r.why + '）');
         }
         if (r.ok && rec.state === 'call') {
-          Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
-          if (Overlay.show(got.blob, { doc }).shown) rec.overlays++;
+          if (cfg.chime === true) Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
+          if (cfg.overlay === true && Overlay.show(got.blob, { doc }).shown) rec.overlays++;
         }
       } catch (e) {
         shot.why = 'error';

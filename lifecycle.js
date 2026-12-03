@@ -368,6 +368,10 @@ const Lifecycle = (() => {
         }
         shot.width = got.width;
         shot.height = got.height;
+        if (typeof got.settleMs === 'number') {
+          shot.settleMs = got.settleMs;
+          shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));
+        }
         if (rec.state !== 'call') {
           shot.why = 'ended';
           return;
@@ -383,8 +387,8 @@ const Lifecycle = (() => {
           err('photo', '下書きが ' + r.left + ' 枚残った（' + r.why + '）');
         }
         if (r.ok && rec.state === 'call') {
-          Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
-          if (Overlay.show(got.blob, { doc }).shown) rec.overlays++;
+          if (cfg.chime === true) Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
+          if (cfg.overlay === true && Overlay.show(got.blob, { doc }).shown) rec.overlays++;
         }
       } catch (e) {
         shot.why = 'error';

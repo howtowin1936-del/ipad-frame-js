@@ -11,6 +11,8 @@ const Lifecycle = (() => {
   const FIRED_KEY = 'ipad-frame-js:fired';
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
+  const HOLD_WAIT_MS = 8000;
+  const SEND_POLL_MS = 25;
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -286,6 +288,7 @@ const Lifecycle = (() => {
       kind: null,
       state: null,
       presence: 'off',
+      hold: 'off:wait',
       presses: [],
       shots: [],
       chimes: [],
@@ -342,10 +345,51 @@ const Lifecycle = (() => {
     let camera = null;
     let listen = null;
     let busy = false;
+    let hold = null;
     rec.state = 'wait';
     root.dataset.frameState = 'wait';
 
+    function holdStart() {
+      if (hold || machine.state !== 'call') return;
+      if (!camera) {
+        rec.hold = 'off:no-camera';
+        return;
+      }
+      let h;
+      try {
+        h = Photo.hold(camera);
+      } catch (e) {
+        rec.hold = 'off:error';
+        err('hold', e);
+        return;
+      }
+      hold = h;
+      rec.hold = h.state;
+      h.ready.then((ok) => {
+        if (hold !== h) return;
+        rec.hold = h.state;
+        if (!ok && h.error) err('hold', h.error);
+      });
+    }
+
+    function holdEnd() {
+      const h = hold;
+      hold = null;
+      if (!h) {
+        if (rec.hold !== 'off:wait') rec.hold = 'off:ended';
+        return;
+      }
+      rec.hold = 'off:ended';
+      h.release().then(
+        (r) => {
+          if (r && r.restored === false) err('hold', '戻せない: ' + r.restoreError);
+        },
+        (e) => err('hold', e),
+      );
+    }
+
     async function shootFlow(hit) {
+      const t0 = now();
       const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
       push(rec.shots, shot);
       if (!camera) {
@@ -359,13 +403,27 @@ const Lifecycle = (() => {
       busy = true;
       try {
         let got;
+        const h = hold;
+        let gopts;
+        if (h) {
+          let id = null;
+          await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
+          g.clearTimeout(id);
+          if (rec.state !== 'call' || hold !== h) {
+            shot.why = 'ended';
+            return;
+          }
+          gopts = h.opts();
+        }
+        shot.held = !!gopts && gopts.raise === null;
         try {
-          got = await Photo.grab(camera);
+          got = await Photo.grab(camera, gopts);
         } catch (e) {
           shot.why = e && e.code === 'no-frame' ? 'no-frame' : 'grab';
           err('photo', e);
           return;
         }
+        shot.grabMs = Math.round(now() - t0);
         shot.width = got.width;
         shot.height = got.height;
         if (typeof got.settleMs === 'number') {
@@ -376,7 +434,10 @@ const Lifecycle = (() => {
           shot.why = 'ended';
           return;
         }
-        const r = await Photo.send(doc, got.blob);
+        const ts = now();
+        const r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS });
+        shot.sendMs = Math.round(now() - ts);
+        shot.pressMs = r.pressMs;
         shot.ok = r.ok;
         shot.why = r.why;
         shot.tries = r.tries;
@@ -414,6 +475,7 @@ const Lifecycle = (() => {
           rec.state = 'call';
           root.dataset.frameState = 'call';
           if (presence) presence.setInCall(true);
+          holdStart();
           if (!listen) {
             try {
               listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit), onError: (e) => err('listen', e) });
@@ -427,6 +489,7 @@ const Lifecycle = (() => {
           if (presence) presence.setInCall(false);
           if (listen) listen.stop();
           listen = null;
+          holdEnd();
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -457,6 +520,7 @@ const Lifecycle = (() => {
     (async () => {
       try {
         camera = cfg.camera || (await Presence.openCamera());
+        holdStart();
         presence = await Presence.start({
           camera,
           detector: cfg.detector,

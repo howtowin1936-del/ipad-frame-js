@@ -54,13 +54,15 @@ const Photo = (() => {
     return [src.width || 0, src.height || 0];
   }
 
-  async function biggerFrame(v, area, ms) {
+  async function biggerFrame(v, area, ms, stop) {
     const end = now() + ms;
     while (now() < end) {
+      if (stop && stop()) return;
       const [w, h] = sizeOf(v);
       if (w * h > area) break;
       await sleep(50);
     }
+    if (stop && stop()) return;
     if (typeof v.requestVideoFrameCallback === 'function') {
       await new Promise((r) => {
         const id = setTimeout(r, 300);
@@ -91,13 +93,13 @@ const Photo = (() => {
     }
   }
 
-  async function settle(src, out, o) {
+  async function settle(src, out, o, stop) {
     const t0 = now();
     if (typeof out.light0 !== 'number' || !(o.settleMs > 0)) return;
     const goal = out.light0 * o.settleRatio;
     const end = t0 + o.settleMs;
     let l = light(src);
-    while ((l === null || l < goal) && now() < end) {
+    while ((l === null || l < goal) && now() < end && !(stop && stop())) {
       await sleep(o.settlePollMs);
       l = light(src);
     }
@@ -159,6 +161,95 @@ const Photo = (() => {
         }
       }
     }
+  }
+
+  let releasing = Promise.resolve();
+
+  function hold(cam, opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const src = cam && cam.video ? cam.video : null;
+    const stream = src ? cam.stream : null;
+    const tracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
+    const track = tracks[0] || null;
+    const st = { raised: false, late: false, done: false, released: false, why: null, error: null, before: null, info: {} };
+    const stop = () => st.released;
+    const prev = releasing;
+    const t0 = now();
+    const ready = (async () => {
+      try {
+        await prev;
+        if (st.released) {
+          st.why = 'released';
+          return false;
+        }
+        if (!o.raise) {
+          st.why = 'no-raise';
+          return false;
+        }
+        if (!src || !track || track.readyState !== 'live' || typeof track.applyConstraints !== 'function') {
+          st.why = 'no-track';
+          return false;
+        }
+        const out = { light0: light(src) };
+        st.before = typeof track.getConstraints === 'function' ? track.getConstraints() : {};
+        const [w0, h0] = sizeOf(src);
+        try {
+          await within(track.applyConstraints(Object.assign({}, st.before, o.raise)), o.constraintMs, 'applyConstraints');
+        } catch (e) {
+          st.error = msg(e);
+          st.late = !!e && e.code === 'timeout';
+          st.why = st.late ? 'timeout' : 'raise';
+          return false;
+        }
+        st.raised = true;
+        await biggerFrame(src, w0 * h0, o.frameWaitMs, stop);
+        await settle(src, out, o, stop);
+        st.info = { light0: out.light0, light1: out.light1, settleMs: out.settleMs, ms: Math.round(now() - t0) };
+        if (st.released) {
+          st.why = 'released';
+          return false;
+        }
+        st.done = true;
+        return true;
+      } catch (e) {
+        st.error = msg(e);
+        st.why = 'error';
+        return false;
+      }
+    })();
+    let rel = null;
+    function release() {
+      if (rel) return rel;
+      st.released = true;
+      rel = (async () => {
+        await ready;
+        if (!(st.raised || st.late)) return { restored: null };
+        try {
+          await within(track.applyConstraints(st.before), o.constraintMs, 'applyConstraints');
+          return { restored: true };
+        } catch (e) {
+          return { restored: false, restoreError: msg(e) };
+        }
+      })();
+      releasing = rel.then(() => undefined, () => undefined);
+      return rel;
+    }
+    return {
+      ready,
+      opts: () => (st.raised && !st.released ? { raise: null } : {}),
+      release,
+      get state() {
+        if (st.released) return 'off:released';
+        if (st.done) return 'on';
+        return st.why ? 'off:' + st.why : 'off:raising';
+      },
+      get error() {
+        return st.error;
+      },
+      get info() {
+        return Object.assign({}, st.info);
+      },
+    };
   }
 
   const labelOf = (b) => (b.getAttribute('aria-label') || '').trim();
@@ -241,6 +332,7 @@ const Photo = (() => {
     let clicks = 0;
     let puts = 0;
     let dropped = 0;
+    let pressMs = null;
     let seen = false;
     let input = null;
     const landed = () => {
@@ -277,6 +369,7 @@ const Photo = (() => {
         if (!ready || typeof ready.click !== 'function') continue;
         const n = drops(doc).length;
         if (n > 1) return { ok: false, why: 'many-draft:' + n };
+        if (pressMs === null) pressMs = Math.round(now() - t0);
         ready.click();
         clicks++;
         if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
@@ -294,7 +387,7 @@ const Photo = (() => {
         left = d.left;
       }
     }
-    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0) }, left > 0 ? { left } : {});
+    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, left > 0 ? { left } : {});
   }
 
   let busy = false;
@@ -320,5 +413,5 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, DROP, fit, grab, send, shoot };
+  return { DEFAULTS, LOG, SEND, DROP, fit, grab, hold, send, shoot };
 })();

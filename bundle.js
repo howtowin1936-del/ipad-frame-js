@@ -79,7 +79,7 @@ const Presence = (() => {
 
   const DEFAULTS = Object.freeze({
     nearWidth: 0.15,
-    frontal: 0.5,
+    frontal: 0.35,
     minScore: 0.5,
     holdMs: 2000,
     hitRatio: 0.75,
@@ -977,13 +977,15 @@ const Photo = (() => {
     return [src.width || 0, src.height || 0];
   }
 
-  async function biggerFrame(v, area, ms) {
+  async function biggerFrame(v, area, ms, stop) {
     const end = now() + ms;
     while (now() < end) {
+      if (stop && stop()) return;
       const [w, h] = sizeOf(v);
       if (w * h > area) break;
       await sleep(50);
     }
+    if (stop && stop()) return;
     if (typeof v.requestVideoFrameCallback === 'function') {
       await new Promise((r) => {
         const id = setTimeout(r, 300);
@@ -1014,13 +1016,13 @@ const Photo = (() => {
     }
   }
 
-  async function settle(src, out, o) {
+  async function settle(src, out, o, stop) {
     const t0 = now();
     if (typeof out.light0 !== 'number' || !(o.settleMs > 0)) return;
     const goal = out.light0 * o.settleRatio;
     const end = t0 + o.settleMs;
     let l = light(src);
-    while ((l === null || l < goal) && now() < end) {
+    while ((l === null || l < goal) && now() < end && !(stop && stop())) {
       await sleep(o.settlePollMs);
       l = light(src);
     }
@@ -1082,6 +1084,95 @@ const Photo = (() => {
         }
       }
     }
+  }
+
+  let releasing = Promise.resolve();
+
+  function hold(cam, opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const src = cam && cam.video ? cam.video : null;
+    const stream = src ? cam.stream : null;
+    const tracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
+    const track = tracks[0] || null;
+    const st = { raised: false, late: false, done: false, released: false, why: null, error: null, before: null, info: {} };
+    const stop = () => st.released;
+    const prev = releasing;
+    const t0 = now();
+    const ready = (async () => {
+      try {
+        await prev;
+        if (st.released) {
+          st.why = 'released';
+          return false;
+        }
+        if (!o.raise) {
+          st.why = 'no-raise';
+          return false;
+        }
+        if (!src || !track || track.readyState !== 'live' || typeof track.applyConstraints !== 'function') {
+          st.why = 'no-track';
+          return false;
+        }
+        const out = { light0: light(src) };
+        st.before = typeof track.getConstraints === 'function' ? track.getConstraints() : {};
+        const [w0, h0] = sizeOf(src);
+        try {
+          await within(track.applyConstraints(Object.assign({}, st.before, o.raise)), o.constraintMs, 'applyConstraints');
+        } catch (e) {
+          st.error = msg(e);
+          st.late = !!e && e.code === 'timeout';
+          st.why = st.late ? 'timeout' : 'raise';
+          return false;
+        }
+        st.raised = true;
+        await biggerFrame(src, w0 * h0, o.frameWaitMs, stop);
+        await settle(src, out, o, stop);
+        st.info = { light0: out.light0, light1: out.light1, settleMs: out.settleMs, ms: Math.round(now() - t0) };
+        if (st.released) {
+          st.why = 'released';
+          return false;
+        }
+        st.done = true;
+        return true;
+      } catch (e) {
+        st.error = msg(e);
+        st.why = 'error';
+        return false;
+      }
+    })();
+    let rel = null;
+    function release() {
+      if (rel) return rel;
+      st.released = true;
+      rel = (async () => {
+        await ready;
+        if (!(st.raised || st.late)) return { restored: null };
+        try {
+          await within(track.applyConstraints(st.before), o.constraintMs, 'applyConstraints');
+          return { restored: true };
+        } catch (e) {
+          return { restored: false, restoreError: msg(e) };
+        }
+      })();
+      releasing = rel.then(() => undefined, () => undefined);
+      return rel;
+    }
+    return {
+      ready,
+      opts: () => (st.raised && !st.released ? { raise: null } : {}),
+      release,
+      get state() {
+        if (st.released) return 'off:released';
+        if (st.done) return 'on';
+        return st.why ? 'off:' + st.why : 'off:raising';
+      },
+      get error() {
+        return st.error;
+      },
+      get info() {
+        return Object.assign({}, st.info);
+      },
+    };
   }
 
   const labelOf = (b) => (b.getAttribute('aria-label') || '').trim();
@@ -1164,6 +1255,7 @@ const Photo = (() => {
     let clicks = 0;
     let puts = 0;
     let dropped = 0;
+    let pressMs = null;
     let seen = false;
     let input = null;
     const landed = () => {
@@ -1200,6 +1292,7 @@ const Photo = (() => {
         if (!ready || typeof ready.click !== 'function') continue;
         const n = drops(doc).length;
         if (n > 1) return { ok: false, why: 'many-draft:' + n };
+        if (pressMs === null) pressMs = Math.round(now() - t0);
         ready.click();
         clicks++;
         if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
@@ -1217,7 +1310,7 @@ const Photo = (() => {
         left = d.left;
       }
     }
-    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0) }, left > 0 ? { left } : {});
+    return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, left > 0 ? { left } : {});
   }
 
   let busy = false;
@@ -1243,7 +1336,7 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, DROP, fit, grab, send, shoot };
+  return { DEFAULTS, LOG, SEND, DROP, fit, grab, hold, send, shoot };
 })();
 const Chime = (() => {
   'use strict';
@@ -1501,6 +1594,8 @@ const Lifecycle = (() => {
   const FIRED_KEY = 'ipad-frame-js:fired';
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
+  const HOLD_WAIT_MS = 8000;
+  const SEND_POLL_MS = 25;
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -1776,6 +1871,7 @@ const Lifecycle = (() => {
       kind: null,
       state: null,
       presence: 'off',
+      hold: 'off:wait',
       presses: [],
       shots: [],
       chimes: [],
@@ -1832,10 +1928,51 @@ const Lifecycle = (() => {
     let camera = null;
     let listen = null;
     let busy = false;
+    let hold = null;
     rec.state = 'wait';
     root.dataset.frameState = 'wait';
 
+    function holdStart() {
+      if (hold || machine.state !== 'call') return;
+      if (!camera) {
+        rec.hold = 'off:no-camera';
+        return;
+      }
+      let h;
+      try {
+        h = Photo.hold(camera);
+      } catch (e) {
+        rec.hold = 'off:error';
+        err('hold', e);
+        return;
+      }
+      hold = h;
+      rec.hold = h.state;
+      h.ready.then((ok) => {
+        if (hold !== h) return;
+        rec.hold = h.state;
+        if (!ok && h.error) err('hold', h.error);
+      });
+    }
+
+    function holdEnd() {
+      const h = hold;
+      hold = null;
+      if (!h) {
+        if (rec.hold !== 'off:wait') rec.hold = 'off:ended';
+        return;
+      }
+      rec.hold = 'off:ended';
+      h.release().then(
+        (r) => {
+          if (r && r.restored === false) err('hold', '戻せない: ' + r.restoreError);
+        },
+        (e) => err('hold', e),
+      );
+    }
+
     async function shootFlow(hit) {
+      const t0 = now();
       const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
       push(rec.shots, shot);
       if (!camera) {
@@ -1849,13 +1986,27 @@ const Lifecycle = (() => {
       busy = true;
       try {
         let got;
+        const h = hold;
+        let gopts;
+        if (h) {
+          let id = null;
+          await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
+          g.clearTimeout(id);
+          if (rec.state !== 'call' || hold !== h) {
+            shot.why = 'ended';
+            return;
+          }
+          gopts = h.opts();
+        }
+        shot.held = !!gopts && gopts.raise === null;
         try {
-          got = await Photo.grab(camera);
+          got = await Photo.grab(camera, gopts);
         } catch (e) {
           shot.why = e && e.code === 'no-frame' ? 'no-frame' : 'grab';
           err('photo', e);
           return;
         }
+        shot.grabMs = Math.round(now() - t0);
         shot.width = got.width;
         shot.height = got.height;
         if (typeof got.settleMs === 'number') {
@@ -1866,7 +2017,10 @@ const Lifecycle = (() => {
           shot.why = 'ended';
           return;
         }
-        const r = await Photo.send(doc, got.blob);
+        const ts = now();
+        const r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS });
+        shot.sendMs = Math.round(now() - ts);
+        shot.pressMs = r.pressMs;
         shot.ok = r.ok;
         shot.why = r.why;
         shot.tries = r.tries;
@@ -1904,6 +2058,7 @@ const Lifecycle = (() => {
           rec.state = 'call';
           root.dataset.frameState = 'call';
           if (presence) presence.setInCall(true);
+          holdStart();
           if (!listen) {
             try {
               listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit), onError: (e) => err('listen', e) });
@@ -1917,6 +2072,7 @@ const Lifecycle = (() => {
           if (presence) presence.setInCall(false);
           if (listen) listen.stop();
           listen = null;
+          holdEnd();
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -1947,6 +2103,7 @@ const Lifecycle = (() => {
     (async () => {
       try {
         camera = cfg.camera || (await Presence.openCamera());
+        holdStart();
         presence = await Presence.start({
           camera,
           detector: cfg.detector,

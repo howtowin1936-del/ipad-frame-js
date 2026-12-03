@@ -3,7 +3,7 @@ const Presence = (() => {
 
   const DEFAULTS = Object.freeze({
     nearWidth: 0.15,
-    frontal: 0.5,
+    frontal: 0.35,
     minScore: 0.5,
     holdMs: 2000,
     hitRatio: 0.75,

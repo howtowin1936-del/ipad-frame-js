@@ -72,7 +72,34 @@ const Call = (() => {
     return r.reason;
   }
 
-  return { LABELS, IN_CALL, find, press };
+  const MIC = Object.freeze({ on: 'ミュート', muted: 'ミュートを解除' });
+
+  function mic(doc) {
+    const hits = [];
+    for (const b of doc.querySelectorAll('button[aria-label]')) {
+      const label = (b.getAttribute('aria-label') || '').trim();
+      if ((label === MIC.on || label === MIC.muted) && !b.closest('[aria-hidden="true"], [inert]')) hits.push(b);
+    }
+    if (hits.length === 0) return { state: 'none', button: null };
+    if (hits.length > 1) return { state: 'many:' + hits.length, button: null };
+    const b = hits[0];
+    const label = (b.getAttribute('aria-label') || '').trim();
+    const pressed = b.getAttribute('aria-pressed');
+    if (label === MIC.on && pressed === 'false') return { state: 'not-muted', button: b };
+    if (label === MIC.muted && pressed === 'true') return { state: 'muted', button: b };
+    return { state: 'unclear', button: b };
+  }
+
+  function unmute(doc) {
+    const m = mic(doc);
+    if (m.state !== 'muted') return m.state;
+    const b = m.button;
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return 'disabled';
+    b.click();
+    return 'pressed';
+  }
+
+  return { LABELS, IN_CALL, MIC, find, press, mic, unmute };
 })();
 const Presence = (() => {
   'use strict';
@@ -122,6 +149,7 @@ const Presence = (() => {
     let tracks = [];
     let lastObs = null;
     let lastFace = null;
+    let lastSeen = null;
 
     function observe(t, faces, frameW) {
       if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
@@ -129,6 +157,7 @@ const Presence = (() => {
       lastObs = t;
       const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
       const any = js.some((j) => j.seen);
+      if (js.some((j) => j.near)) lastSeen = t;
       const cands = js.filter((j) => j.near && j.frontal);
       if (boot && any) {
         boot.mark('firstFaceMs');
@@ -206,6 +235,9 @@ const Presence = (() => {
       get inCall() {
         return inCall;
       },
+      get lastSeen() {
+        return lastSeen;
+      },
       options: o,
     };
   }
@@ -244,6 +276,140 @@ const Presence = (() => {
     return b;
   }
 
+  const STORE_DB = 'ipad-frame-js';
+  const STORE_OS = 'files';
+  const STORE_WAIT_MS = 3000;
+  const STORE_LATE_MS = 30000;
+
+  function within(p, ms, what) {
+    let timer;
+    const late = new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error(what + ' が ' + ms + ' ms で終わらない')), ms);
+    });
+    return Promise.race([p, late]).finally(() => clearTimeout(timer));
+  }
+
+  function idbStore(idb, dbName) {
+    if (!idb || typeof idb.open !== 'function') return null;
+    let opening = null;
+    const open = () => {
+      if (!opening) {
+        opening = new Promise((ok, ng) => {
+          const r = idb.open(dbName || STORE_DB, 1);
+          r.onupgradeneeded = () => r.result.createObjectStore(STORE_OS);
+          r.onsuccess = () => ok(r.result);
+          r.onerror = () => ng(r.error || new Error('IndexedDB を開けない'));
+          r.onblocked = () => ng(new Error('IndexedDB を開けない（blocked）'));
+        });
+        opening.catch(() => {
+          opening = null;
+        });
+      }
+      return opening;
+    };
+    return {
+      async get(name) {
+        const db = await open();
+        const v = await new Promise((ok, ng) => {
+          const q = db.transaction(STORE_OS, 'readonly').objectStore(STORE_OS).get(name);
+          q.onsuccess = () => ok(q.result);
+          q.onerror = () => ng(q.error || new Error('IndexedDB から読めない'));
+        });
+        if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        if (Object.prototype.toString.call(v) === '[object ArrayBuffer]') return new Uint8Array(v);
+        return null;
+      },
+      async put(name, bytes) {
+        const db = await open();
+        if (!bytes || !bytes.byteLength) throw new Error(name + ': 残すバイトが空');
+        await new Promise((ok, ng) => {
+          const tx = db.transaction(STORE_OS, 'readwrite');
+          tx.oncomplete = () => ok();
+          tx.onerror = () => ng(tx.error || new Error('IndexedDB に書けない'));
+          tx.onabort = () => ng(tx.error || new Error('IndexedDB に書けない（abort）'));
+          tx.objectStore(STORE_OS).put(bytes, name);
+        });
+      },
+    };
+  }
+
+  async function loadFiles(opts) {
+    const o = opts || {};
+    const getFile = o.getFile || fetchFrom(o.baseUrl || BASE_URL);
+    let store = o.store;
+    if (store === undefined) {
+      store = null;
+      if (!o.getFile) {
+        try {
+          store = idbStore(globalThis.indexedDB);
+        } catch (e) {
+          store = null;
+        }
+      }
+    }
+    const waitMs = typeof o.storeWaitMs === 'number' ? o.storeWaitMs : STORE_WAIT_MS;
+    const lateMs = typeof o.storeLateMs === 'number' ? o.storeLateMs : STORE_LATE_MS;
+    const told = new Set();
+    const tell = (kind, name, e) => {
+      if (told.has(kind) || !o.onError) return;
+      told.add(kind);
+      const what = kind === 'get' ? '顔の検知の型を端末の残しから読めない' : '顔の検知の型を端末に残せない';
+      try {
+        o.onError(new Error(what + '（' + name + ': ' + (e && e.message ? e.message : String(e)) + '）'));
+      } catch (x) {
+      }
+    };
+    const files = {};
+    const where = {};
+    const saves = [];
+    await Promise.all(
+      Object.keys(FILES).map(async (k) => {
+        const f = FILES[k];
+        let late = null;
+        if (store) {
+          const reading = Promise.resolve().then(() => store.get(f.name));
+          try {
+            const b = await within(reading, waitMs, '残しの読み');
+            if (b instanceof Uint8Array && (await sha256Hex(b)) === f.sha256) {
+              files[k] = b;
+              where[k] = 'store';
+              return;
+            }
+          } catch (e) {
+            tell('get', f.name, e);
+            late = reading;
+          }
+        }
+        try {
+          files[k] = await getVerified(getFile, f);
+        } catch (e) {
+          const b = late ? await within(late, lateMs, '残しの読み（待ち直し）').catch(() => null) : null;
+          if (!(b instanceof Uint8Array && (await sha256Hex(b)) === f.sha256)) throw e;
+          files[k] = b;
+          where[k] = 'store';
+          return;
+        }
+        where[k] = 'net';
+        if (store) {
+          saves.push(
+            Promise.resolve()
+              .then(() => store.put(f.name, files[k]))
+              .then(
+                () => 1,
+                (e) => {
+                  tell('put', f.name, e);
+                  return 0;
+                },
+              ),
+          );
+        }
+      }),
+    );
+    const kinds = new Set(Object.values(where));
+    const from = kinds.size === 1 ? Array.from(kinds)[0] : 'mixed';
+    return { files, from, saved: Promise.all(saves).then((a) => a.reduce((x, y) => x + y, 0)) };
+  }
+
   function runVendor(code, exportName) {
     const tail = '\n;return typeof ' + exportName + " === 'undefined' ? undefined : " + exportName + ';';
     try {
@@ -275,10 +441,9 @@ const Presence = (() => {
 
   async function loadDetector(opts) {
     const o = opts || {};
-    const getFile = o.getFile || fetchFrom(o.baseUrl || BASE_URL);
-    const [glue, wasm, vision, model] = await Promise.all(
-      [FILES.glue, FILES.wasm, FILES.vision, FILES.model].map((f) => getVerified(getFile, f)),
-    );
+    const got = await loadFiles(o);
+    if (o.onFiles) o.onFiles(got.from);
+    const { glue, wasm, vision, model } = got.files;
     const dec = new TextDecoder();
     const factory = runVendor(dec.decode(glue), 'ModuleFactory');
     const Vision = runVendor(dec.decode(vision), 'Vision');
@@ -436,6 +601,11 @@ const Presence = (() => {
       } catch (e) {
         fail(e);
       }
+      try {
+        if (p.onSeen && machine.lastSeen === t) p.onSeen();
+      } catch (e) {
+        fail(e);
+      }
       return ev;
     }
     return {
@@ -453,7 +623,16 @@ const Presence = (() => {
     if (o.camera) watchFirstFrame(o.camera.video, o.onFirstFrame);
     const machine = createMachine(o.options, boot);
     const own = !o.detector;
-    const det = o.detector || (await loadDetector({ getFile: o.getFile, baseUrl: o.baseUrl, minScore: machine.options.minScore }));
+    const det =
+      o.detector ||
+      (await loadDetector({
+        getFile: o.getFile,
+        baseUrl: o.baseUrl,
+        store: o.store,
+        minScore: machine.options.minScore,
+        onError: o.onError,
+        onFiles: o.onFiles,
+      }));
     if (boot) boot.mark('detectorReadyMs');
     let cam;
     try {
@@ -463,7 +642,9 @@ const Presence = (() => {
       throw e;
     }
     const canvas = document.createElement('canvas');
-    const step = makeTick({ machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
+    const step = makeTick({
+      machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onError: o.onError, onStall: o.onStall,
+    });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
@@ -477,12 +658,15 @@ const Presence = (() => {
     };
   }
 
-  return { DEFAULTS, BASE_URL, FILES, judgeFace, createMachine, toFaces, sha256Hex, fetchFrom, runVendor, loadDetector, openCamera, makeTick, start };
+  return {
+    DEFAULTS, BASE_URL, FILES, judgeFace, createMachine, toFaces, sha256Hex, fetchFrom, idbStore, loadFiles, runVendor, loadDetector, openCamera,
+    makeTick, start,
+  };
 })();
 const Lockdown = (() => {
   'use strict';
 
-  const ALLOW = Object.freeze(['通話音声をミュート', 'ミュート', '通話を終了']);
+  const ALLOW = Object.freeze(['通話音声をミュート', 'ミュート', 'ミュートを解除', '通話を終了']);
   const SURFACE = 'section[data-testid="voice-video-surface"]';
   const CONTROLS = '[data-testid="voice-video-controls"]';
   const BUTTONS = 'button, [role="button"]';
@@ -1325,10 +1509,21 @@ const Photo = (() => {
     let textWhy = null;
     let textMs = null;
     let textLanded = null;
+    let keptText = null;
     const clearText = () => {
       if (!want) return;
       const f = fieldOf(doc);
       if (f && f.value !== '' && wrote.has(f.value)) write(f, '');
+    };
+    let kept = null;
+    const clearField = () => {
+      const f = fieldOf(doc);
+      if (!f || f.value === '') return;
+      if (wrote.has(f.value)) write(f, '');
+      else if (kept === null) {
+        kept = f.value;
+        write(f, '');
+      }
     };
     const t0 = now();
     const base = new Set(userImgs(doc));
@@ -1361,7 +1556,7 @@ const Photo = (() => {
         input = p.input;
         tries++;
         if (tries === 1 || (clicks === 0 && !pressable())) {
-          clearText();
+          clearField();
           const d = await drop(doc, o);
           dropped += d.pressed;
           left = d.left;
@@ -1424,6 +1619,11 @@ const Photo = (() => {
         dropped += d.pressed;
         left = d.left;
       }
+      if (kept !== null) {
+        const f = fieldOf(doc);
+        if (f && f.value === '') write(f, kept);
+        keptText = !!f && f.value === kept;
+      }
     }
     if (want && r && r.ok) {
       const mine = userImgs(doc).filter((i) => !base.has(i));
@@ -1434,7 +1634,7 @@ const Photo = (() => {
       textLanded = !!(await until(has, now() + o.textWaitMs, o.pollMs));
     }
     const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: clicks > 0 ? sentText : null } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
-      textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {});
+      textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {}, keptText !== null ? { keptText } : {});
     return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, more);
   }
 
@@ -1715,13 +1915,16 @@ const Lifecycle = (() => {
     callWaitMs: 20000,
     graceMs: 60000,
     nearRetryMs: 60000,
+    nearSeenMs: 3000,
     ghostMs: 30000,
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
   const OPENED_KEY = 'ipad-frame-js:opened';
   const OPEN_WINDOW_MS = 60000;
+  const BOOT_QUIET_MS = 300000;
   const PRESENCE_WAIT_MS = 15000;
   const SCENE_WAIT_MS = 8000;
+  const UNMUTE_CHECK_MS = 1000;
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
@@ -1794,12 +1997,15 @@ const Lifecycle = (() => {
     let state = 'wait';
     let logged = false;
     let pressedAt = null;
-    let openPending = o.openCall !== false && o.openNow !== false;
+    const bootUntil = typeof o.bootUntil === 'number' && isFinite(o.bootUntil) ? o.bootUntil : null;
+    const quiet = (t) => o.locked === true || (bootUntil !== null && !(typeof t === 'number' && t >= bootUntil));
+    let openPending = o.openCall !== false && o.openNow !== false && o.locked !== true;
     let openUntil = typeof o.openUntil === 'number' ? o.openUntil : null;
     let curtain = null;
     let near = false;
     let nearDone = false;
     let nearTry = -Infinity;
+    let seenAt = null;
     let noted = null;
     let pendingKey = null;
     let ghostAt = null;
@@ -1859,6 +2065,7 @@ const Lifecycle = (() => {
       const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
       const due = key !== null && !fired.has(key);
       if (openPending && openUntil !== null && !(typeof wall === 'number' && wall < openUntil)) openPending = false;
+      if (openPending && quiet(t)) openPending = false;
       if (openPending && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady) {
         if (due) pendingKey = key;
         pressedAt = t;
@@ -1879,7 +2086,8 @@ const Lifecycle = (() => {
           acts.push('press:time');
         }
       }
-      if (state === 'wait' && logged && pressedAt === null && near && !nearDone && t - nearTry >= o.nearRetryMs) {
+      const fresh = seenAt !== null && t - seenAt <= o.nearSeenMs;
+      if (state === 'wait' && logged && pressedAt === null && near && fresh && !nearDone && t - nearTry >= o.nearRetryMs) {
         pressedAt = t;
         nearTry = t;
         acts.push('press:near');
@@ -1887,9 +2095,14 @@ const Lifecycle = (() => {
       return curtainActs(acts);
     }
 
+    function seen(t) {
+      if (typeof t === 'number' && isFinite(t)) seenAt = t;
+    }
+
     function lift(t) {
       const acts = [];
       near = true;
+      seen(t);
       nearDone = state === 'call';
       if (state === 'wait' && logged && pressedAt === null) {
         pressedAt = t;
@@ -1916,8 +2129,8 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
-    function reopen(wall) {
-      if (o.openCall === false || state !== 'wait' || pressedAt !== null || typeof wall !== 'number' || !isFinite(wall)) return false;
+    function reopen(wall, t) {
+      if (o.openCall === false || state !== 'wait' || pressedAt !== null || typeof wall !== 'number' || !isFinite(wall) || quiet(t)) return false;
       openPending = true;
       openUntil = wall + OPEN_WINDOW_MS;
       return true;
@@ -1928,6 +2141,7 @@ const Lifecycle = (() => {
       bad: sched.bad,
       times: sched.mins,
       observe,
+      seen,
       lift,
       lower,
       pressed,
@@ -2086,11 +2300,13 @@ const Lifecycle = (() => {
       kind: null,
       state: null,
       presence: 'off',
+      presenceFiles: null,
       hold: 'off:wait',
       presses: [],
       shots: [],
       presends: [],
       selfSkips: 0,
+      unmutes: [],
       chimes: [],
       overlays: 0,
       heartbeat: null,
@@ -2143,12 +2359,22 @@ const Lifecycle = (() => {
 
     const root = doc.documentElement;
     const curtain = Curtain.create(doc);
-    const opened = sessionOpened(g, Date.now());
-    const mo = { times: cfg.times, openCall: cfg.openCall, openNow: opened.open === 'launch', openUntil: opened.until, fired: sessionFired(g) };
+    const wall0 = Date.now();
+    const opened = sessionOpened(g, wall0);
+    const locked = cfg.locked === true;
+    const up = typeof cfg.uptimeSec === 'number' && isFinite(cfg.uptimeSec) && cfg.uptimeSec >= 0 ? cfg.uptimeSec : null;
+    const bootLeft = up !== null && up * 1000 < BOOT_QUIET_MS ? BOOT_QUIET_MS - up * 1000 : null;
+    const quietOpen = locked || bootLeft !== null;
+    const mo = {
+      times: cfg.times, openCall: cfg.openCall, openNow: opened.open === 'launch' && !quietOpen, openUntil: quietOpen ? null : opened.until,
+      locked, bootUntil: bootLeft === null ? null : startedAt + bootLeft, fired: sessionFired(g),
+    };
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
     rec.open = opened.open;
     rec.openUntil = machine.openUntil;
+    rec.locked = locked;
+    rec.bootUntil = bootLeft === null ? null : Math.ceil(wall0 + bootLeft);
     rec.shows = 0;
     rec.lastShow = null;
     const setFault = () => {
@@ -2228,11 +2454,18 @@ const Lifecycle = (() => {
       }
     }
 
+    function samplerOf(call) {
+      if (!call.sample) {
+        const track = camera.stream?.getVideoTracks?.()[0];
+        const sample = Photo.frameSampler(doc);
+        call.sample = (image) => track && (track.readyState !== 'live' || track.muted) ? null : sample(image);
+      }
+      return call.sample;
+    }
+
     function watchScene(call) {
       const src = camera.video || camera;
-      const track = camera.stream?.getVideoTracks?.()[0];
-      const sample = Photo.frameSampler(doc);
-      call.sample = (image) => track && (track.readyState !== 'live' || track.muted) ? null : sample(image);
+      samplerOf(call);
       let pending = null;
       const tick = () => {
         if (typeof src.requestVideoFrameCallback !== 'function') sampleScene(call, src, src.currentTime);
@@ -2302,6 +2535,14 @@ const Lifecycle = (() => {
       const text = textFor(word);
       const shot = { at, word, ok: false, why: null };
       push(rec.shots, shot);
+      const camEnd = now() + HOLD_WAIT_MS;
+      while (!camera && presenceLate && rec.presence !== 'failed' && inSameCall() && now() < camEnd) {
+        await new Promise((r) => g.setTimeout(r, 50));
+      }
+      if (!inSameCall()) {
+        shot.why = 'ended';
+        return;
+      }
       if (!camera) {
         shot.why = 'no-camera';
         return;
@@ -2348,7 +2589,7 @@ const Lifecycle = (() => {
           }
           Object.assign(gopts, h.opts());
         }
-        gopts.sample = call.sample;
+        gopts.sample = presend ? samplerOf(call) : call.sample;
         shot.held = gopts.raise === null;
         try {
           got = await Photo.grab(camera, gopts);
@@ -2396,6 +2637,10 @@ const Lifecycle = (() => {
           err('photo', '字を付けられない（' + r.textWhy + '）・字の無いまま「送信」を押した');
         }
         if (r.textLanded === false && shot.text !== null) err('photo', '載った写真の吹き出しに字「' + shot.text + '」が無い');
+        if (typeof r.keptText === 'boolean') {
+          shot.keptText = r.keptText;
+          if (!r.keptText) err('photo', '送る前に除けた欄の字を欄へ戻せない');
+        }
         shot.ok = r.ok;
         shot.why = r.why;
         if (presend && (r.ok || r.clicks > 0)) {
@@ -2420,6 +2665,43 @@ const Lifecycle = (() => {
       } finally {
         busy = false;
       }
+    }
+
+    function checkMic(call) {
+      const m = call && call.mic;
+      if (!m || m.done) return;
+      try {
+        if (m.pressedAt !== null) {
+          const s = Call.mic(doc).state;
+          if (s !== 'not-muted' && now() - m.pressedAt < UNMUTE_CHECK_MS) return;
+          m.entry.after = s;
+          m.done = true;
+          if (s !== 'not-muted') err('unmute', '押したが消音が外れなかった（' + s + '）');
+          return;
+        }
+        const r = Call.unmute(doc);
+        if (!m.entry) push(rec.unmutes, (m.entry = { at: Date.now(), result: r }));
+        else {
+          m.entry.result = r;
+          m.entry.waitMs = Math.round(now() - m.startedAt);
+        }
+        if (r === 'pressed') m.pressedAt = now();
+        else if (r !== 'none' && r !== 'disabled') {
+          m.done = true;
+          if (r !== 'not-muted') err('unmute', 'マイクの釦を読めず押さなかった（' + r + '）');
+        }
+      } catch (e) {
+        m.done = true;
+        err('unmute', e);
+      }
+    }
+    function endMic(call) {
+      const m = call && call.mic;
+      if (!m || m.done) return;
+      m.done = true;
+      if (!m.entry) return;
+      if (m.pressedAt !== null) m.entry.after = 'ended';
+      else err('unmute', '通話の終わりまでマイクの釦を押せなかった（' + m.entry.result + '）');
     }
 
     function apply(acts) {
@@ -2464,6 +2746,7 @@ const Lifecycle = (() => {
           voiceBeforeCall = false;
           rec.state = 'call';
           root.dataset.frameState = 'call';
+          call.mic = { entry: null, done: false, pressedAt: null, startedAt: now() };
           if (presence) presence.setInCall(true);
           holdStart();
           if (!listen) {
@@ -2474,6 +2757,7 @@ const Lifecycle = (() => {
             }
           }
         } else if (a === 'call:end') {
+          endMic(activeCall);
           g.clearTimeout(activeCall?.sceneTimer);
           activeCall?.stopSampling?.();
           activeCall = null;
@@ -2504,10 +2788,13 @@ const Lifecycle = (() => {
 
     function observePage() {
       try {
-        apply(machine.observe(now(), Date.now(), view(machine.openPending || boot.callButtonReadyMs === undefined)));
+        const v = view(machine.openPending || boot.callButtonReadyMs === undefined);
+        if (doc.visibilityState === 'hidden') v.callReady = false;
+        apply(machine.observe(now(), Date.now(), v));
       } catch (e) {
         err('tick', e);
       }
+      if (activeCall) checkMic(activeCall);
     }
     const tick = () => {
       observePage();
@@ -2525,7 +2812,7 @@ const Lifecycle = (() => {
         rec.shows++;
         rec.lastShow = Date.now();
         observePage();
-        if (machine.reopen(Date.now())) {
+        if (machine.reopen(Date.now(), now())) {
           rec.openUntil = machine.openUntil;
           tick();
         } else maybeStartPresence();
@@ -2574,8 +2861,12 @@ const Lifecycle = (() => {
               if (boot.pressedMs === undefined) boot[name]++;
             },
           },
+          onSeen: () => machine.seen(now()),
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
+          onFiles: (from) => {
+            rec.presenceFiles = from;
+          },
           onError: (e) => err('presence', e),
           onStall: (on) => {
             stalled = !!on;

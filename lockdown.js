@@ -1,7 +1,7 @@
 const Lockdown = (() => {
   'use strict';
 
-  const ALLOW = Object.freeze(['通話音声をミュート', 'ミュート', '通話を終了']);
+  const ALLOW = Object.freeze(['通話音声をミュート', 'ミュート', 'ミュートを解除', '通話を終了']);
   const SURFACE = 'section[data-testid="voice-video-surface"]';
   const CONTROLS = '[data-testid="voice-video-controls"]';
   const BUTTONS = 'button, [role="button"]';

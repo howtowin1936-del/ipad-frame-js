@@ -7,13 +7,16 @@ const Lifecycle = (() => {
     callWaitMs: 20000,
     graceMs: 60000,
     nearRetryMs: 60000,
+    nearSeenMs: 3000,
     ghostMs: 30000,
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
   const OPENED_KEY = 'ipad-frame-js:opened';
   const OPEN_WINDOW_MS = 60000;
+  const BOOT_QUIET_MS = 300000;
   const PRESENCE_WAIT_MS = 15000;
   const SCENE_WAIT_MS = 8000;
+  const UNMUTE_CHECK_MS = 1000;
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
@@ -86,12 +89,15 @@ const Lifecycle = (() => {
     let state = 'wait';
     let logged = false;
     let pressedAt = null;
-    let openPending = o.openCall !== false && o.openNow !== false;
+    const bootUntil = typeof o.bootUntil === 'number' && isFinite(o.bootUntil) ? o.bootUntil : null;
+    const quiet = (t) => o.locked === true || (bootUntil !== null && !(typeof t === 'number' && t >= bootUntil));
+    let openPending = o.openCall !== false && o.openNow !== false && o.locked !== true;
     let openUntil = typeof o.openUntil === 'number' ? o.openUntil : null;
     let curtain = null;
     let near = false;
     let nearDone = false;
     let nearTry = -Infinity;
+    let seenAt = null;
     let noted = null;
     let pendingKey = null;
     let ghostAt = null;
@@ -151,6 +157,7 @@ const Lifecycle = (() => {
       const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
       const due = key !== null && !fired.has(key);
       if (openPending && openUntil !== null && !(typeof wall === 'number' && wall < openUntil)) openPending = false;
+      if (openPending && quiet(t)) openPending = false;
       if (openPending && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady) {
         if (due) pendingKey = key;
         pressedAt = t;
@@ -171,7 +178,8 @@ const Lifecycle = (() => {
           acts.push('press:time');
         }
       }
-      if (state === 'wait' && logged && pressedAt === null && near && !nearDone && t - nearTry >= o.nearRetryMs) {
+      const fresh = seenAt !== null && t - seenAt <= o.nearSeenMs;
+      if (state === 'wait' && logged && pressedAt === null && near && fresh && !nearDone && t - nearTry >= o.nearRetryMs) {
         pressedAt = t;
         nearTry = t;
         acts.push('press:near');
@@ -179,9 +187,14 @@ const Lifecycle = (() => {
       return curtainActs(acts);
     }
 
+    function seen(t) {
+      if (typeof t === 'number' && isFinite(t)) seenAt = t;
+    }
+
     function lift(t) {
       const acts = [];
       near = true;
+      seen(t);
       nearDone = state === 'call';
       if (state === 'wait' && logged && pressedAt === null) {
         pressedAt = t;
@@ -208,8 +221,8 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
-    function reopen(wall) {
-      if (o.openCall === false || state !== 'wait' || pressedAt !== null || typeof wall !== 'number' || !isFinite(wall)) return false;
+    function reopen(wall, t) {
+      if (o.openCall === false || state !== 'wait' || pressedAt !== null || typeof wall !== 'number' || !isFinite(wall) || quiet(t)) return false;
       openPending = true;
       openUntil = wall + OPEN_WINDOW_MS;
       return true;
@@ -220,6 +233,7 @@ const Lifecycle = (() => {
       bad: sched.bad,
       times: sched.mins,
       observe,
+      seen,
       lift,
       lower,
       pressed,
@@ -378,11 +392,13 @@ const Lifecycle = (() => {
       kind: null,
       state: null,
       presence: 'off',
+      presenceFiles: null,
       hold: 'off:wait',
       presses: [],
       shots: [],
       presends: [],
       selfSkips: 0,
+      unmutes: [],
       chimes: [],
       overlays: 0,
       heartbeat: null,
@@ -435,12 +451,22 @@ const Lifecycle = (() => {
 
     const root = doc.documentElement;
     const curtain = Curtain.create(doc);
-    const opened = sessionOpened(g, Date.now());
-    const mo = { times: cfg.times, openCall: cfg.openCall, openNow: opened.open === 'launch', openUntil: opened.until, fired: sessionFired(g) };
+    const wall0 = Date.now();
+    const opened = sessionOpened(g, wall0);
+    const locked = cfg.locked === true;
+    const up = typeof cfg.uptimeSec === 'number' && isFinite(cfg.uptimeSec) && cfg.uptimeSec >= 0 ? cfg.uptimeSec : null;
+    const bootLeft = up !== null && up * 1000 < BOOT_QUIET_MS ? BOOT_QUIET_MS - up * 1000 : null;
+    const quietOpen = locked || bootLeft !== null;
+    const mo = {
+      times: cfg.times, openCall: cfg.openCall, openNow: opened.open === 'launch' && !quietOpen, openUntil: quietOpen ? null : opened.until,
+      locked, bootUntil: bootLeft === null ? null : startedAt + bootLeft, fired: sessionFired(g),
+    };
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
     rec.open = opened.open;
     rec.openUntil = machine.openUntil;
+    rec.locked = locked;
+    rec.bootUntil = bootLeft === null ? null : Math.ceil(wall0 + bootLeft);
     rec.shows = 0;
     rec.lastShow = null;
     const setFault = () => {
@@ -520,11 +546,18 @@ const Lifecycle = (() => {
       }
     }
 
+    function samplerOf(call) {
+      if (!call.sample) {
+        const track = camera.stream?.getVideoTracks?.()[0];
+        const sample = Photo.frameSampler(doc);
+        call.sample = (image) => track && (track.readyState !== 'live' || track.muted) ? null : sample(image);
+      }
+      return call.sample;
+    }
+
     function watchScene(call) {
       const src = camera.video || camera;
-      const track = camera.stream?.getVideoTracks?.()[0];
-      const sample = Photo.frameSampler(doc);
-      call.sample = (image) => track && (track.readyState !== 'live' || track.muted) ? null : sample(image);
+      samplerOf(call);
       let pending = null;
       const tick = () => {
         if (typeof src.requestVideoFrameCallback !== 'function') sampleScene(call, src, src.currentTime);
@@ -594,6 +627,14 @@ const Lifecycle = (() => {
       const text = textFor(word);
       const shot = { at, word, ok: false, why: null };
       push(rec.shots, shot);
+      const camEnd = now() + HOLD_WAIT_MS;
+      while (!camera && presenceLate && rec.presence !== 'failed' && inSameCall() && now() < camEnd) {
+        await new Promise((r) => g.setTimeout(r, 50));
+      }
+      if (!inSameCall()) {
+        shot.why = 'ended';
+        return;
+      }
       if (!camera) {
         shot.why = 'no-camera';
         return;
@@ -640,7 +681,7 @@ const Lifecycle = (() => {
           }
           Object.assign(gopts, h.opts());
         }
-        gopts.sample = call.sample;
+        gopts.sample = presend ? samplerOf(call) : call.sample;
         shot.held = gopts.raise === null;
         try {
           got = await Photo.grab(camera, gopts);
@@ -688,6 +729,10 @@ const Lifecycle = (() => {
           err('photo', '字を付けられない（' + r.textWhy + '）・字の無いまま「送信」を押した');
         }
         if (r.textLanded === false && shot.text !== null) err('photo', '載った写真の吹き出しに字「' + shot.text + '」が無い');
+        if (typeof r.keptText === 'boolean') {
+          shot.keptText = r.keptText;
+          if (!r.keptText) err('photo', '送る前に除けた欄の字を欄へ戻せない');
+        }
         shot.ok = r.ok;
         shot.why = r.why;
         if (presend && (r.ok || r.clicks > 0)) {
@@ -712,6 +757,43 @@ const Lifecycle = (() => {
       } finally {
         busy = false;
       }
+    }
+
+    function checkMic(call) {
+      const m = call && call.mic;
+      if (!m || m.done) return;
+      try {
+        if (m.pressedAt !== null) {
+          const s = Call.mic(doc).state;
+          if (s !== 'not-muted' && now() - m.pressedAt < UNMUTE_CHECK_MS) return;
+          m.entry.after = s;
+          m.done = true;
+          if (s !== 'not-muted') err('unmute', '押したが消音が外れなかった（' + s + '）');
+          return;
+        }
+        const r = Call.unmute(doc);
+        if (!m.entry) push(rec.unmutes, (m.entry = { at: Date.now(), result: r }));
+        else {
+          m.entry.result = r;
+          m.entry.waitMs = Math.round(now() - m.startedAt);
+        }
+        if (r === 'pressed') m.pressedAt = now();
+        else if (r !== 'none' && r !== 'disabled') {
+          m.done = true;
+          if (r !== 'not-muted') err('unmute', 'マイクの釦を読めず押さなかった（' + r + '）');
+        }
+      } catch (e) {
+        m.done = true;
+        err('unmute', e);
+      }
+    }
+    function endMic(call) {
+      const m = call && call.mic;
+      if (!m || m.done) return;
+      m.done = true;
+      if (!m.entry) return;
+      if (m.pressedAt !== null) m.entry.after = 'ended';
+      else err('unmute', '通話の終わりまでマイクの釦を押せなかった（' + m.entry.result + '）');
     }
 
     function apply(acts) {
@@ -756,6 +838,7 @@ const Lifecycle = (() => {
           voiceBeforeCall = false;
           rec.state = 'call';
           root.dataset.frameState = 'call';
+          call.mic = { entry: null, done: false, pressedAt: null, startedAt: now() };
           if (presence) presence.setInCall(true);
           holdStart();
           if (!listen) {
@@ -766,6 +849,7 @@ const Lifecycle = (() => {
             }
           }
         } else if (a === 'call:end') {
+          endMic(activeCall);
           g.clearTimeout(activeCall?.sceneTimer);
           activeCall?.stopSampling?.();
           activeCall = null;
@@ -796,10 +880,13 @@ const Lifecycle = (() => {
 
     function observePage() {
       try {
-        apply(machine.observe(now(), Date.now(), view(machine.openPending || boot.callButtonReadyMs === undefined)));
+        const v = view(machine.openPending || boot.callButtonReadyMs === undefined);
+        if (doc.visibilityState === 'hidden') v.callReady = false;
+        apply(machine.observe(now(), Date.now(), v));
       } catch (e) {
         err('tick', e);
       }
+      if (activeCall) checkMic(activeCall);
     }
     const tick = () => {
       observePage();
@@ -817,7 +904,7 @@ const Lifecycle = (() => {
         rec.shows++;
         rec.lastShow = Date.now();
         observePage();
-        if (machine.reopen(Date.now())) {
+        if (machine.reopen(Date.now(), now())) {
           rec.openUntil = machine.openUntil;
           tick();
         } else maybeStartPresence();
@@ -866,8 +953,12 @@ const Lifecycle = (() => {
               if (boot.pressedMs === undefined) boot[name]++;
             },
           },
+          onSeen: () => machine.seen(now()),
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
+          onFiles: (from) => {
+            rec.presenceFiles = from;
+          },
           onError: (e) => err('presence', e),
           onStall: (on) => {
             stalled = !!on;

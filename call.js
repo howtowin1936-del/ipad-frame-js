@@ -27,5 +27,32 @@ const Call = (() => {
     return r.reason;
   }
 
-  return { LABELS, IN_CALL, find, press };
+  const MIC = Object.freeze({ on: 'ミュート', muted: 'ミュートを解除' });
+
+  function mic(doc) {
+    const hits = [];
+    for (const b of doc.querySelectorAll('button[aria-label]')) {
+      const label = (b.getAttribute('aria-label') || '').trim();
+      if ((label === MIC.on || label === MIC.muted) && !b.closest('[aria-hidden="true"], [inert]')) hits.push(b);
+    }
+    if (hits.length === 0) return { state: 'none', button: null };
+    if (hits.length > 1) return { state: 'many:' + hits.length, button: null };
+    const b = hits[0];
+    const label = (b.getAttribute('aria-label') || '').trim();
+    const pressed = b.getAttribute('aria-pressed');
+    if (label === MIC.on && pressed === 'false') return { state: 'not-muted', button: b };
+    if (label === MIC.muted && pressed === 'true') return { state: 'muted', button: b };
+    return { state: 'unclear', button: b };
+  }
+
+  function unmute(doc) {
+    const m = mic(doc);
+    if (m.state !== 'muted') return m.state;
+    const b = m.button;
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return 'disabled';
+    b.click();
+    return 'pressed';
+  }
+
+  return { LABELS, IN_CALL, MIC, find, press, mic, unmute };
 })();

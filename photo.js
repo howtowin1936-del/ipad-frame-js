@@ -377,10 +377,21 @@ const Photo = (() => {
     let textWhy = null;
     let textMs = null;
     let textLanded = null;
+    let keptText = null;
     const clearText = () => {
       if (!want) return;
       const f = fieldOf(doc);
       if (f && f.value !== '' && wrote.has(f.value)) write(f, '');
+    };
+    let kept = null;
+    const clearField = () => {
+      const f = fieldOf(doc);
+      if (!f || f.value === '') return;
+      if (wrote.has(f.value)) write(f, '');
+      else if (kept === null) {
+        kept = f.value;
+        write(f, '');
+      }
     };
     const t0 = now();
     const base = new Set(userImgs(doc));
@@ -413,7 +424,7 @@ const Photo = (() => {
         input = p.input;
         tries++;
         if (tries === 1 || (clicks === 0 && !pressable())) {
-          clearText();
+          clearField();
           const d = await drop(doc, o);
           dropped += d.pressed;
           left = d.left;
@@ -476,6 +487,11 @@ const Photo = (() => {
         dropped += d.pressed;
         left = d.left;
       }
+      if (kept !== null) {
+        const f = fieldOf(doc);
+        if (f && f.value === '') write(f, kept);
+        keptText = !!f && f.value === kept;
+      }
     }
     if (want && r && r.ok) {
       const mine = userImgs(doc).filter((i) => !base.has(i));
@@ -486,7 +502,7 @@ const Photo = (() => {
       textLanded = !!(await until(has, now() + o.textWaitMs, o.pollMs));
     }
     const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: clicks > 0 ? sentText : null } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
-      textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {});
+      textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {}, keptText !== null ? { keptText } : {});
     return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, more);
   }
 

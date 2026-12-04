@@ -46,6 +46,7 @@ const Presence = (() => {
     let tracks = [];
     let lastObs = null;
     let lastFace = null;
+    let lastSeen = null;
 
     function observe(t, faces, frameW) {
       if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
@@ -53,6 +54,7 @@ const Presence = (() => {
       lastObs = t;
       const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
       const any = js.some((j) => j.seen);
+      if (js.some((j) => j.near)) lastSeen = t;
       const cands = js.filter((j) => j.near && j.frontal);
       if (boot && any) {
         boot.mark('firstFaceMs');
@@ -130,6 +132,9 @@ const Presence = (() => {
       get inCall() {
         return inCall;
       },
+      get lastSeen() {
+        return lastSeen;
+      },
       options: o,
     };
   }
@@ -168,6 +173,140 @@ const Presence = (() => {
     return b;
   }
 
+  const STORE_DB = 'ipad-frame-js';
+  const STORE_OS = 'files';
+  const STORE_WAIT_MS = 3000;
+  const STORE_LATE_MS = 30000;
+
+  function within(p, ms, what) {
+    let timer;
+    const late = new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error(what + ' が ' + ms + ' ms で終わらない')), ms);
+    });
+    return Promise.race([p, late]).finally(() => clearTimeout(timer));
+  }
+
+  function idbStore(idb, dbName) {
+    if (!idb || typeof idb.open !== 'function') return null;
+    let opening = null;
+    const open = () => {
+      if (!opening) {
+        opening = new Promise((ok, ng) => {
+          const r = idb.open(dbName || STORE_DB, 1);
+          r.onupgradeneeded = () => r.result.createObjectStore(STORE_OS);
+          r.onsuccess = () => ok(r.result);
+          r.onerror = () => ng(r.error || new Error('IndexedDB を開けない'));
+          r.onblocked = () => ng(new Error('IndexedDB を開けない（blocked）'));
+        });
+        opening.catch(() => {
+          opening = null;
+        });
+      }
+      return opening;
+    };
+    return {
+      async get(name) {
+        const db = await open();
+        const v = await new Promise((ok, ng) => {
+          const q = db.transaction(STORE_OS, 'readonly').objectStore(STORE_OS).get(name);
+          q.onsuccess = () => ok(q.result);
+          q.onerror = () => ng(q.error || new Error('IndexedDB から読めない'));
+        });
+        if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        if (Object.prototype.toString.call(v) === '[object ArrayBuffer]') return new Uint8Array(v);
+        return null;
+      },
+      async put(name, bytes) {
+        const db = await open();
+        if (!bytes || !bytes.byteLength) throw new Error(name + ': 残すバイトが空');
+        await new Promise((ok, ng) => {
+          const tx = db.transaction(STORE_OS, 'readwrite');
+          tx.oncomplete = () => ok();
+          tx.onerror = () => ng(tx.error || new Error('IndexedDB に書けない'));
+          tx.onabort = () => ng(tx.error || new Error('IndexedDB に書けない（abort）'));
+          tx.objectStore(STORE_OS).put(bytes, name);
+        });
+      },
+    };
+  }
+
+  async function loadFiles(opts) {
+    const o = opts || {};
+    const getFile = o.getFile || fetchFrom(o.baseUrl || BASE_URL);
+    let store = o.store;
+    if (store === undefined) {
+      store = null;
+      if (!o.getFile) {
+        try {
+          store = idbStore(globalThis.indexedDB);
+        } catch (e) {
+          store = null;
+        }
+      }
+    }
+    const waitMs = typeof o.storeWaitMs === 'number' ? o.storeWaitMs : STORE_WAIT_MS;
+    const lateMs = typeof o.storeLateMs === 'number' ? o.storeLateMs : STORE_LATE_MS;
+    const told = new Set();
+    const tell = (kind, name, e) => {
+      if (told.has(kind) || !o.onError) return;
+      told.add(kind);
+      const what = kind === 'get' ? '顔の検知の型を端末の残しから読めない' : '顔の検知の型を端末に残せない';
+      try {
+        o.onError(new Error(what + '（' + name + ': ' + (e && e.message ? e.message : String(e)) + '）'));
+      } catch (x) {
+      }
+    };
+    const files = {};
+    const where = {};
+    const saves = [];
+    await Promise.all(
+      Object.keys(FILES).map(async (k) => {
+        const f = FILES[k];
+        let late = null;
+        if (store) {
+          const reading = Promise.resolve().then(() => store.get(f.name));
+          try {
+            const b = await within(reading, waitMs, '残しの読み');
+            if (b instanceof Uint8Array && (await sha256Hex(b)) === f.sha256) {
+              files[k] = b;
+              where[k] = 'store';
+              return;
+            }
+          } catch (e) {
+            tell('get', f.name, e);
+            late = reading;
+          }
+        }
+        try {
+          files[k] = await getVerified(getFile, f);
+        } catch (e) {
+          const b = late ? await within(late, lateMs, '残しの読み（待ち直し）').catch(() => null) : null;
+          if (!(b instanceof Uint8Array && (await sha256Hex(b)) === f.sha256)) throw e;
+          files[k] = b;
+          where[k] = 'store';
+          return;
+        }
+        where[k] = 'net';
+        if (store) {
+          saves.push(
+            Promise.resolve()
+              .then(() => store.put(f.name, files[k]))
+              .then(
+                () => 1,
+                (e) => {
+                  tell('put', f.name, e);
+                  return 0;
+                },
+              ),
+          );
+        }
+      }),
+    );
+    const kinds = new Set(Object.values(where));
+    const from = kinds.size === 1 ? Array.from(kinds)[0] : 'mixed';
+    return { files, from, saved: Promise.all(saves).then((a) => a.reduce((x, y) => x + y, 0)) };
+  }
+
   function runVendor(code, exportName) {
     const tail = '\n;return typeof ' + exportName + " === 'undefined' ? undefined : " + exportName + ';';
     try {
@@ -199,10 +338,9 @@ const Presence = (() => {
 
   async function loadDetector(opts) {
     const o = opts || {};
-    const getFile = o.getFile || fetchFrom(o.baseUrl || BASE_URL);
-    const [glue, wasm, vision, model] = await Promise.all(
-      [FILES.glue, FILES.wasm, FILES.vision, FILES.model].map((f) => getVerified(getFile, f)),
-    );
+    const got = await loadFiles(o);
+    if (o.onFiles) o.onFiles(got.from);
+    const { glue, wasm, vision, model } = got.files;
     const dec = new TextDecoder();
     const factory = runVendor(dec.decode(glue), 'ModuleFactory');
     const Vision = runVendor(dec.decode(vision), 'Vision');
@@ -360,6 +498,11 @@ const Presence = (() => {
       } catch (e) {
         fail(e);
       }
+      try {
+        if (p.onSeen && machine.lastSeen === t) p.onSeen();
+      } catch (e) {
+        fail(e);
+      }
       return ev;
     }
     return {
@@ -377,7 +520,16 @@ const Presence = (() => {
     if (o.camera) watchFirstFrame(o.camera.video, o.onFirstFrame);
     const machine = createMachine(o.options, boot);
     const own = !o.detector;
-    const det = o.detector || (await loadDetector({ getFile: o.getFile, baseUrl: o.baseUrl, minScore: machine.options.minScore }));
+    const det =
+      o.detector ||
+      (await loadDetector({
+        getFile: o.getFile,
+        baseUrl: o.baseUrl,
+        store: o.store,
+        minScore: machine.options.minScore,
+        onError: o.onError,
+        onFiles: o.onFiles,
+      }));
     if (boot) boot.mark('detectorReadyMs');
     let cam;
     try {
@@ -387,7 +539,9 @@ const Presence = (() => {
       throw e;
     }
     const canvas = document.createElement('canvas');
-    const step = makeTick({ machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
+    const step = makeTick({
+      machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onError: o.onError, onStall: o.onStall,
+    });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
@@ -401,5 +555,8 @@ const Presence = (() => {
     };
   }
 
-  return { DEFAULTS, BASE_URL, FILES, judgeFace, createMachine, toFaces, sha256Hex, fetchFrom, runVendor, loadDetector, openCamera, makeTick, start };
+  return {
+    DEFAULTS, BASE_URL, FILES, judgeFace, createMachine, toFaces, sha256Hex, fetchFrom, idbStore, loadFiles, runVendor, loadDetector, openCamera,
+    makeTick, start,
+  };
 })();

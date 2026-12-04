@@ -1,23 +1,23 @@
 {
  "files": {
-  "bundle.js": "9696927e6d4c195edb2906e93625b2be0237c55ca5a75e56a34256d4bc084536",
-  "call.js": "bc36edffe2d6901527c0798efcf8929cae46bb12cc0f002a315686b196cb4c38",
+  "bundle.js": "9a4a807595df95ed378e5ca257c93c25e05ab798e31f9c06b46f359facf58e08",
+  "call.js": "c3a034dd8bb9612140292f20b78a854d33bc0e1cc46e7ed924b003268c2b4b93",
   "chime.js": "a875631e9d64ccfe61167cfc6109da80bf1b7966194a76927051cb2567d28649",
   "curtain.js": "cf2aaba446897a1d9439bc5335a95c334fb07c01cc83c905502ea7af89be0938",
   "frame.css": "ab73ef6e399f03bac4f20db91560c8b218459216bb1446b7e8c994747f3989c5",
   "heartbeat.js": "f8eba3098b5557490e6c09589bdba0ae035509d9ef3165824ebfbef4e9b8b84d",
-  "lifecycle.js": "563628ee80f5a52d5f257c4b67a00d4adacffa21bd6d40f1dc25d681cb9b8290",
+  "lifecycle.js": "e02925479ccac855e8d1b09d2f4cd4b278bac1b8b72dc664421a4b4bee8968ff",
   "listen.js": "32920ba5325060a30d4bd5e525352ecb3ad96b09a14b8dbf32bac1c470facf0f",
   "loader.js": "1c11f0cd596459b4b4a7f683f0a65683ee73fa904b7b81c8d3047749d7f07e53",
-  "lockdown.js": "2a1785951a8403c9473d20aecf5038b9f89c28f5675670154c37295d42f6c5dc",
+  "lockdown.js": "4212e1888884cbdc5623f6983880b79cbaea81e8014ecb919270c9bf3cca9f98",
   "mediapipe/LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
   "mediapipe/blaze_face_short_range.tflite": "b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f",
   "mediapipe/vision_bundle.js.txt": "9c2d4373d0f50dfcc91b07b6a884a74c42e163e067757b40fcf24b0edf800f3d",
   "mediapipe/vision_wasm_internal.js.txt": "2aa5fd3fdd3d8208cd7587df0bb19fb6925c4ea16a76dd025aedc1f64d6a6309",
   "mediapipe/vision_wasm_internal.wasm": "225bc06c0f51a9cf31fea0e9e0b0243e9e01fb5ef332cc1a7fa6656dbdfdaabf",
   "overlay.js": "69d3fdf8e9f11668f1dab477ffa09e18ca8ee89fadeb9d122a95ed8241feb6fb",
-  "photo.js": "fc1c9a2b9f4f95ca7b7f7f90b27402cfe3c12d96ac4585b98c76a2ded266ad86",
-  "presence.js": "b2efbc6d17d8a7696964580c4794166a38574673f863cf3239d8f6774a40ce1f"
+  "photo.js": "b94087c488341ca88af79ac3db76af9a10e2c6546fc4933e7a3d1f1a99bf2f27",
+  "presence.js": "b69e6ca5b8239ed54a9d175e2746485397e3e0680d710cfa005431718d5c0bd9"
  },
- "version": 20261204034500
+ "version": 20261204094753
 }

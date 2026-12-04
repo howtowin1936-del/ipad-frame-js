@@ -80,6 +80,8 @@ const Photo = (() => {
     }
   }
 
+  const luma = (d, k) => 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+
   function light(src) {
     const c = document.createElement('canvas');
     try {
@@ -89,7 +91,7 @@ const Photo = (() => {
       g.drawImage(src, 0, 0, 32, 32);
       const d = g.getImageData(0, 0, 32, 32).data;
       let s = 0;
-      for (let k = 0; k < d.length; k += 4) s += 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+      for (let k = 0; k < d.length; k += 4) s += luma(d, k);
       return s / (d.length / 4);
     } catch (e) {
       return null;
@@ -97,6 +99,25 @@ const Photo = (() => {
       c.width = 0;
       c.height = 0;
     }
+  }
+
+  function frameSampler(doc) {
+    const canvas = doc.createElement('canvas');
+    const width = canvas.width = 64;
+    const height = canvas.height = 48;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    return (src) => {
+      if (!ctx || !src || (typeof src.readyState === 'number' && src.readyState < 2)) return null;
+      try {
+        ctx.drawImage(src, 0, 0, width, height);
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        const frame = new Uint8Array(width * height);
+        for (let i = 0; i < frame.length; i++) frame[i] = Math.round(luma(pixels, i * 4));
+        return frame;
+      } catch {
+        return null;
+      }
+    };
   }
 
   async function settle(src, out, o, stop) {
@@ -151,6 +172,7 @@ const Photo = (() => {
       canvas.width = f.width;
       canvas.height = f.height;
       canvas.getContext('2d').drawImage(src, 0, 0, f.width, f.height);
+      if (o.sample) out.frame = o.sample(canvas);
       const blob = await within(new Promise((res, rej) =>
         canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', o.quality)), o.encodeMs, 'toBlob');
       return Object.assign(out, { blob, width: f.width, height: f.height });
@@ -491,5 +513,5 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, DROP, fit, grab, hold, send, shoot };
+  return { DEFAULTS, LOG, SEND, DROP, fit, frameSampler, grab, hold, send, shoot };
 })();

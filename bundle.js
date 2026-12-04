@@ -1028,6 +1028,8 @@ const Photo = (() => {
     }
   }
 
+  const luma = (d, k) => 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+
   function light(src) {
     const c = document.createElement('canvas');
     try {
@@ -1037,7 +1039,7 @@ const Photo = (() => {
       g.drawImage(src, 0, 0, 32, 32);
       const d = g.getImageData(0, 0, 32, 32).data;
       let s = 0;
-      for (let k = 0; k < d.length; k += 4) s += 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+      for (let k = 0; k < d.length; k += 4) s += luma(d, k);
       return s / (d.length / 4);
     } catch (e) {
       return null;
@@ -1045,6 +1047,25 @@ const Photo = (() => {
       c.width = 0;
       c.height = 0;
     }
+  }
+
+  function frameSampler(doc) {
+    const canvas = doc.createElement('canvas');
+    const width = canvas.width = 64;
+    const height = canvas.height = 48;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    return (src) => {
+      if (!ctx || !src || (typeof src.readyState === 'number' && src.readyState < 2)) return null;
+      try {
+        ctx.drawImage(src, 0, 0, width, height);
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        const frame = new Uint8Array(width * height);
+        for (let i = 0; i < frame.length; i++) frame[i] = Math.round(luma(pixels, i * 4));
+        return frame;
+      } catch {
+        return null;
+      }
+    };
   }
 
   async function settle(src, out, o, stop) {
@@ -1099,6 +1120,7 @@ const Photo = (() => {
       canvas.width = f.width;
       canvas.height = f.height;
       canvas.getContext('2d').drawImage(src, 0, 0, f.width, f.height);
+      if (o.sample) out.frame = o.sample(canvas);
       const blob = await within(new Promise((res, rej) =>
         canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', o.quality)), o.encodeMs, 'toBlob');
       return Object.assign(out, { blob, width: f.width, height: f.height });
@@ -1439,7 +1461,7 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, DROP, fit, grab, hold, send, shoot };
+  return { DEFAULTS, LOG, SEND, DROP, fit, frameSampler, grab, hold, send, shoot };
 })();
 const Chime = (() => {
   'use strict';
@@ -1698,6 +1720,8 @@ const Lifecycle = (() => {
   const FIRED_KEY = 'ipad-frame-js:fired';
   const OPENED_KEY = 'ipad-frame-js:opened';
   const OPEN_WINDOW_MS = 60000;
+  const PRESENCE_WAIT_MS = 15000;
+  const SCENE_WAIT_MS = 8000;
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
@@ -1706,6 +1730,22 @@ const Lifecycle = (() => {
   const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
   const SELF_MS = 5000;
   const SELF_WAIT_MS = 1000;
+  const PRESEND_DEFAULTS = Object.freeze({
+    presendSampleMs: 200,
+    presendMoveDiff: 8,
+    presendStillDiff: 3,
+    presendSameDiff: 6,
+    presendStillMs: 600,
+    presendCooldownMs: 3000,
+    presendFreshMs: 15000,
+  });
+
+  function frameDiff(a, b) {
+    if (!a || !b) return Infinity;
+    let total = 0;
+    for (let i = 0; i < a.length; i++) total += Math.abs(a[i] - b[i]);
+    return total / a.length;
+  }
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const pad = (n) => String(n).padStart(2, '0');
@@ -2030,8 +2070,16 @@ const Lifecycle = (() => {
     const markBoot = (name, t) => {
       if (boot[name] === undefined) boot[name] = Math.round(t ?? now());
     };
-    markBoot('lifecycleStartMs');
+    const startedAt = now();
+    markBoot('lifecycleStartMs', startedAt);
     const cfg = (frame && frame.config) || {};
+    const presenceLate = cfg.presenceLate !== false;
+    const presend = cfg.presend !== false;
+    const p = {};
+    for (const [key, value] of Object.entries(PRESEND_DEFAULTS)) {
+      const min = key === 'presendSampleMs' ? 1 : 0;
+      p[key] = Number.isFinite(cfg[key]) && cfg[key] >= min ? cfg[key] : value;
+    }
     const x = extra || {};
     const rec = {
       version: frame ? frame.version : null,
@@ -2041,6 +2089,7 @@ const Lifecycle = (() => {
       hold: 'off:wait',
       presses: [],
       shots: [],
+      presends: [],
       selfSkips: 0,
       chimes: [],
       overlays: 0,
@@ -2070,15 +2119,16 @@ const Lifecycle = (() => {
     } catch (e) {
       err('marks', e);
     }
-    const view = (checkOpen = false) => {
+    const view = (checkReady = false) => {
       const { button, reason: r } = Call.find(doc);
       if (rec.kind === 'muse' && boot.callButtonSeenMs === undefined) {
         const buttonReason = r === 'in-call' ? Call.find(doc, undefined, []).reason : r;
         if (buttonReason !== 'none') markBoot('callButtonSeenMs');
       }
-      const callReady = checkOpen && r === 'ok' && !button.matches(':disabled') && !button.closest('[aria-hidden="true"], [inert], [hidden]') &&
+      const callReady = checkReady && r === 'ok' && !button.matches(':disabled') && !button.closest('[aria-hidden="true"], [inert], [hidden]') &&
         (button.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
           (button.getClientRects().length > 0 && g.getComputedStyle(button).visibility === 'visible'));
+      if (callReady) markBoot('callButtonReadyMs');
       return { logged: r !== 'none', inCall: r === 'in-call', live: r === 'in-call' && endButtons(doc).live.length > 0, callReady };
     };
     let fault = null;
@@ -2109,13 +2159,20 @@ const Lifecycle = (() => {
     let camera = null;
     let listen = null;
     let activeCall = null;
+    let openPressWaiting = false;
+    let voiceBeforeCall = false;
+    let presenceStarted = false;
+    let presenceTimer;
     let busy = false;
+    let presendAfter = 0;
+    let presending = null;
     let hold = null;
     rec.state = 'wait';
     root.dataset.frameState = 'wait';
 
     function holdStart() {
-      if (hold || machine.state !== 'call') return;
+      const call = activeCall;
+      if (hold || !call) return;
       if (!camera) {
         rec.hold = 'off:no-camera';
         return;
@@ -2134,7 +2191,9 @@ const Lifecycle = (() => {
         if (hold !== h) return;
         rec.hold = h.state;
         if (!ok && h.error) err('hold', h.error);
-      });
+        call.holdReady = ok;
+        maybeWatchScene(call);
+      }).catch((e) => err('hold', e));
     }
 
     function holdEnd() {
@@ -2153,10 +2212,83 @@ const Lifecycle = (() => {
       );
     }
 
+    function allowScene(call) {
+      if (!call || !presend || call.sceneAllowed) return;
+      call.sceneAllowed = true;
+      g.clearTimeout(call.sceneTimer);
+      maybeWatchScene(call);
+    }
+
+    function maybeWatchScene(call) {
+      if (activeCall !== call || !call.holdReady || !call.sceneAllowed || call.stopSampling) return;
+      try {
+        watchScene(call);
+      } catch (e) {
+        err('hold', e);
+      }
+    }
+
+    function watchScene(call) {
+      const src = camera.video || camera;
+      const track = camera.stream?.getVideoTracks?.()[0];
+      const sample = Photo.frameSampler(doc);
+      call.sample = (image) => track && (track.readyState !== 'live' || track.muted) ? null : sample(image);
+      let pending = null;
+      const tick = () => {
+        if (typeof src.requestVideoFrameCallback !== 'function') sampleScene(call, src, src.currentTime);
+        else if (pending === null) {
+          pending = src.requestVideoFrameCallback(() => {
+            pending = null;
+            sampleScene(call, src);
+          });
+        }
+      };
+      tick();
+      const timer = g.setInterval(tick, p.presendSampleMs);
+      call.stopSampling = () => {
+        g.clearInterval(timer);
+        if (pending !== null) src.cancelVideoFrameCallback?.(pending);
+      };
+    }
+
+    function sampleScene(call, src, videoTime) {
+      if (activeCall !== call) return;
+      const t = now();
+      const prev = call.previous;
+      const visible = doc.visibilityState !== 'hidden';
+      if (visible && prev && typeof videoTime === 'number' && videoTime === prev.videoTime) return;
+      const frame = visible ? call.sample(src) : null;
+      call.previous = frame ? { frame, at: t, videoTime } : null;
+      if (!prev || !frame || t - prev.at > p.presendSampleMs * 2) {
+        call.motion = null;
+        call.stillSince = null;
+        return;
+      }
+      const delta = frameDiff(frame, prev.frame);
+      if (delta >= p.presendMoveDiff) call.motion = delta;
+      if (delta >= p.presendMoveDiff || delta > p.presendStillDiff) {
+        call.stillSince = null;
+        return;
+      }
+      if (call.motion === null) return;
+      call.stillSince ??= prev.at;
+      if (t - call.stillSince < p.presendStillMs || busy || t < presendAfter) return;
+      const motion = call.motion;
+      call.motion = null;
+      call.stillSince = null;
+      const diff = frameDiff(frame, call.lastPhoto?.frame);
+      if (diff <= p.presendSameDiff) return;
+      const shot = { at: Date.now(), ok: false, why: null, motion, still: delta, diff: Number.isFinite(diff) ? diff : null };
+      push(rec.presends, shot);
+      presending = sendPhoto(shot, null, call, t, frame).finally(() => { presending = null; });
+    }
+
     let self = null;
-    async function shootFlow(hit, inSameCall) {
+    async function shootFlow(hit, call) {
+      const inSameCall = () => activeCall === call;
       if (!inSameCall()) return;
       const t0 = now();
+      const at = Date.now();
       if (self && (self.until === null || t0 <= self.until) && hit && hit.key && Listen.clean(hit.text).includes(self.flat)) {
         const end = t0 + SELF_WAIT_MS;
         while (inSameCall() && !Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
@@ -2166,26 +2298,47 @@ const Lifecycle = (() => {
           return;
         }
       }
-      const shot = { at: Date.now(), word: hit && hit.word, ok: false, why: null };
+      const word = hit && hit.word;
+      const text = textFor(word);
+      const shot = { at, word, ok: false, why: null };
       push(rec.shots, shot);
       if (!camera) {
         shot.why = 'no-camera';
+        return;
+      }
+      const last = call.lastPhoto;
+      if (text && !busy && last?.presend && last.at <= t0 && t0 - last.at <= p.presendFreshMs &&
+          call.previous && now() - call.previous.at <= p.presendSampleMs * 2 &&
+          doc.visibilityState !== 'hidden' && frameDiff(call.sample(camera.video || camera), last.frame) <= p.presendSameDiff) {
+        shot.ok = true;
+        shot.why = 'present';
+        return;
+      }
+      if (presending) await presending;
+      if (!inSameCall()) {
+        shot.why = 'ended';
         return;
       }
       if (busy) {
         shot.why = 'busy';
         return;
       }
+      await sendPhoto(shot, cfg.photoText === false ? null : text, call, t0);
+    }
+
+    async function sendPhoto(shot, text, call, t0, candidate = null) {
+      const inSameCall = () => activeCall === call;
+      const canSend = () => inSameCall() && (!candidate || doc.visibilityState !== 'hidden');
       busy = true;
       try {
         let got;
         const h = hold;
-        let gopts;
+        const gopts = {};
         if (h) {
           let id = null;
           const ready = await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
           g.clearTimeout(id);
-          if (!inSameCall() || hold !== h) {
+          if (!canSend() || hold !== h) {
             shot.why = 'ended';
             return;
           }
@@ -2193,9 +2346,10 @@ const Lifecycle = (() => {
             shot.why = 'hold-timeout';
             return;
           }
-          gopts = h.opts();
+          Object.assign(gopts, h.opts());
         }
-        shot.held = !!gopts && gopts.raise === null;
+        gopts.sample = call.sample;
+        shot.held = gopts.raise === null;
         try {
           got = await Photo.grab(camera, gopts);
         } catch (e) {
@@ -2210,17 +2364,22 @@ const Lifecycle = (() => {
           shot.settleMs = got.settleMs;
           shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));
         }
-        if (!inSameCall()) {
+        if (!canSend()) {
           shot.why = 'ended';
           return;
         }
+        if (candidate && frameDiff(candidate, got.frame) > p.presendSameDiff) {
+          shot.why = 'changed';
+          return;
+        }
         const ts = now();
-        const text = cfg.photoText === false ? null : textFor(hit && hit.word);
         const mine = text ? { flat: Listen.clean(text), until: null } : null;
         if (mine) self = mine;
         let r = null;
         try {
-          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text, canSend: inSameCall });
+          const opts = { pollMs: SEND_POLL_MS, canSend };
+          if (!candidate) opts.text = text;
+          r = await Photo.send(doc, got.blob, opts);
         } finally {
           if (mine && self === mine) {
             if (r && r.clicks > 0) mine.until = now() + SELF_MS;
@@ -2239,6 +2398,11 @@ const Lifecycle = (() => {
         if (r.textLanded === false && shot.text !== null) err('photo', '載った写真の吹き出しに字「' + shot.text + '」が無い');
         shot.ok = r.ok;
         shot.why = r.why;
+        if (presend && (r.ok || r.clicks > 0)) {
+          presendAfter = now() + p.presendCooldownMs;
+          if (inSameCall()) call.lastPhoto = r.ok ? { frame: got.frame, at: now(), presend: !!candidate } : null;
+          if (candidate && r.ok) shot.landedAt = Date.now();
+        }
         shot.tries = r.tries;
         shot.clicks = r.clicks;
         shot.dropped = r.dropped;
@@ -2246,7 +2410,7 @@ const Lifecycle = (() => {
           shot.left = r.left;
           err('photo', '下書きが ' + r.left + ' 枚残った（' + r.why + '）');
         }
-        if (r.ok && inSameCall()) {
+        if (!candidate && r.ok && inSameCall()) {
           if (cfg.chime === true) Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
           if (cfg.overlay === true && Overlay.show(got.blob, { doc }).shown) rec.overlays++;
         }
@@ -2266,33 +2430,52 @@ const Lifecycle = (() => {
         } else if (a === 'curtain:hide') {
           const wasShown = curtain.shown;
           curtain.hide();
-          if (wasShown) markBoot('curtainUpMs');
+          if (wasShown) {
+            markBoot('curtainUpMs');
+            openPressWaiting = false;
+            allowScene(activeCall);
+          }
         } else if (a === 'press:open' || a === 'press:near' || a === 'press:time') {
           lock.hold(true);
+          voiceBeforeCall = false;
           const started = now();
           const r = Call.press(doc);
           push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
           if (r !== 'ok') return machine.pressFailed(now());
           markBoot('pressedMs', started);
+          openPressWaiting = a === 'press:open';
           machine.pressed();
-        } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
-        else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
-        else if (a === 'call:start') {
-          const call = {};
+        } else if (a === 'press:late') {
+          openPressWaiting = false;
+          voiceBeforeCall = false;
+          push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
+        } else if (a.startsWith('skip:')) {
+          push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
+        } else if (a === 'call:start') {
+          const call = {
+            sample: null, stopSampling: null, previous: null, motion: null, stillSince: null, lastPhoto: null,
+            holdReady: false, sceneAllowed: false, sceneTimer: undefined,
+          };
           activeCall = call;
-          const inSameCall = () => activeCall === call;
+          if (presend) {
+            if (voiceBeforeCall) allowScene(call);
+            else call.sceneTimer = g.setTimeout(() => allowScene(call), SCENE_WAIT_MS);
+          }
+          voiceBeforeCall = false;
           rec.state = 'call';
           root.dataset.frameState = 'call';
           if (presence) presence.setInCall(true);
           holdStart();
           if (!listen) {
             try {
-              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit, inSameCall), onError: (e) => err('listen', e) });
+              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit, call), onError: (e) => err('listen', e) });
             } catch (e) {
               err('listen', e);
             }
           }
         } else if (a === 'call:end') {
+          g.clearTimeout(activeCall?.sceneTimer);
+          activeCall?.stopSampling?.();
           activeCall = null;
           rec.state = 'wait';
           root.dataset.frameState = 'wait';
@@ -2312,15 +2495,24 @@ const Lifecycle = (() => {
       lock.hold(machine.pressing);
     }
 
-    const tick = () => {
+    const presenceDeadline = startedAt + PRESENCE_WAIT_MS;
+    function maybeStartPresence() {
+      if (!presenceLate || presenceStarted || doc.visibilityState === 'hidden') return;
+      if (now() >= presenceDeadline ||
+          (!machine.openPending && !openPressWaiting && boot.callButtonReadyMs !== undefined)) startPresence();
+    }
+
+    function observePage() {
       try {
-        apply(machine.observe(now(), Date.now(), view(machine.openPending)));
+        apply(machine.observe(now(), Date.now(), view(machine.openPending || boot.callButtonReadyMs === undefined)));
       } catch (e) {
         err('tick', e);
       }
+    }
+    const tick = () => {
+      observePage();
+      maybeStartPresence();
     };
-    tick();
-    g.setInterval(tick, machine.options.tickMs);
     let wasHidden = doc.visibilityState === 'hidden';
     if (typeof doc.addEventListener === 'function') {
       doc.addEventListener('visibilitychange', () => {
@@ -2332,28 +2524,41 @@ const Lifecycle = (() => {
         wasHidden = false;
         rec.shows++;
         rec.lastShow = Date.now();
-        tick();
+        observePage();
         if (machine.reopen(Date.now())) {
           rec.openUntil = machine.openUntil;
           tick();
-        }
+        } else maybeStartPresence();
       });
     }
     if (typeof doc.addEventListener === 'function') {
       doc.addEventListener('playing', (e) => {
         const el = e && e.target;
-        if (!el || el.tagName !== 'AUDIO' || boot.pressedMs === undefined) return;
-        markBoot('voiceMs');
-        rec.lastVoice = Date.now();
+        if (!el || el.tagName !== 'AUDIO' || (!activeCall && !machine.pressing)) return;
+        if (boot.pressedMs !== undefined) {
+          markBoot('voiceMs');
+          rec.lastVoice = Date.now();
+        }
+        if (activeCall) allowScene(activeCall);
+        else voiceBeforeCall = true;
+        openPressWaiting = false;
+        maybeStartPresence();
       }, true);
     }
     try {
-      new g.MutationObserver(tick).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled'] });
+      new g.MutationObserver(tick).observe(root, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled', 'aria-hidden', 'inert', 'hidden'],
+      });
     } catch (e) {
       err('observer', e);
     }
 
-    (async () => {
+    async function startPresence() {
+      if (presenceStarted) return;
+      presenceStarted = true;
+      g.clearTimeout(presenceTimer);
+      rec.presence = 'off';
+      markBoot('presenceStartMs');
       try {
         const onFirstFrame = () => markBoot('firstFrameMs');
         camera = cfg.camera || (await Presence.openCamera(onFirstFrame));
@@ -2385,7 +2590,14 @@ const Lifecycle = (() => {
         rec.presence = 'failed';
         err('presence', e);
       }
-    })();
+    }
+    if (presenceLate) {
+      rec.presence = 'wait';
+      presenceTimer = g.setTimeout(maybeStartPresence, Math.max(0, presenceDeadline - now()));
+    }
+    tick();
+    g.setInterval(tick, machine.options.tickMs);
+    if (!presenceLate) startPresence();
     return rec;
   }
 

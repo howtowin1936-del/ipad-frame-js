@@ -115,7 +115,7 @@ const Presence = (() => {
     return { seen, near: seen && ratio >= o.nearWidth, frontal: seen && turn >= o.frontal, ratio, turn, score, x };
   }
 
-  function createMachine(opts) {
+  function createMachine(opts, boot) {
     const o = Object.freeze(Object.assign({}, DEFAULTS, opts || {}));
     let state = 'waiting';
     let inCall = false;
@@ -129,6 +129,14 @@ const Presence = (() => {
       lastObs = t;
       const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
       const any = js.some((j) => j.seen);
+      const cands = js.filter((j) => j.near && j.frontal);
+      if (boot && any) {
+        boot.mark('firstFaceMs');
+        boot.count('faceHits');
+        if (js.some((j) => j.near)) boot.mark('firstNearMs');
+        if (js.some((j) => j.frontal)) boot.mark('firstFrontalMs');
+        if (cands.length) boot.count('nearFrontalHits');
+      }
 
       if (state === 'lit') {
         if (any) lastFace = t;
@@ -140,7 +148,6 @@ const Presence = (() => {
         return null;
       }
 
-      const cands = js.filter((j) => j.near && j.frontal);
       tracks = tracks.filter((k) => t - k.lastHit <= o.graceMs);
       const pairs = [];
       tracks.forEach((k, i) =>
@@ -168,7 +175,10 @@ const Presence = (() => {
         k.obs = k.obs.filter((w) => w.t >= t - o.holdMs);
       });
       cands.forEach((c, j) => {
-        if (!usedC.has(j)) tracks.push({ start: t, lastHit: t, x: c.x, obs: [{ t, hit: true }] });
+        if (!usedC.has(j)) {
+          tracks.push({ start: t, lastHit: t, x: c.x, obs: [{ t, hit: true }] });
+          if (boot) boot.mark('nearFrontalStartMs');
+        }
       });
       const ready = tracks.some(
         (k) => k.lastHit === t && t - k.start >= o.holdMs && k.obs.filter((w) => w.hit).length / k.obs.length >= o.hitRatio,
@@ -304,7 +314,14 @@ const Presence = (() => {
     }
   }
 
-  async function openCamera() {
+  function watchFirstFrame(video, onFirstFrame) {
+    if (!video || !onFirstFrame) return;
+    if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(onFirstFrame);
+    else if (video.readyState === undefined || video.readyState >= 2) onFirstFrame();
+    else video.addEventListener('loadeddata', onFirstFrame, { once: true });
+  }
+
+  async function openCamera(onFirstFrame) {
     const md = navigator.mediaDevices;
     const c = { video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 5 } }, audio: false };
     const raw = globalThis.MediaDevices && MediaDevices.prototype.getUserMedia;
@@ -317,6 +334,7 @@ const Presence = (() => {
     v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none';
     try {
       document.documentElement.appendChild(v);
+      watchFirstFrame(v, onFirstFrame);
       await v.play();
     } catch (e) {
       for (const t of stream.getTracks()) t.stop();
@@ -334,7 +352,7 @@ const Presence = (() => {
   }
 
   function makeTick(p) {
-    const { machine, cam, det, canvas } = p;
+    const { machine, cam, det, canvas, boot } = p;
     const now = p.now || (() => performance.now());
     const stallMs = machine.options.stallMs;
     const g = canvas.getContext('2d');
@@ -395,6 +413,7 @@ const Presence = (() => {
           canvas.width = Math.round(vw * k);
           canvas.height = Math.round(vh * k);
           g.drawImage(v, 0, 0, canvas.width, canvas.height);
+          if (boot) boot.count('detections');
           faces = toFaces(det.detect(canvas));
           w = canvas.width;
         } catch (e) {
@@ -430,18 +449,21 @@ const Presence = (() => {
 
   async function start(opts) {
     const o = opts || {};
-    const machine = createMachine(o.options);
+    const boot = o.boot;
+    if (o.camera) watchFirstFrame(o.camera.video, o.onFirstFrame);
+    const machine = createMachine(o.options, boot);
     const own = !o.detector;
     const det = o.detector || (await loadDetector({ getFile: o.getFile, baseUrl: o.baseUrl, minScore: machine.options.minScore }));
+    if (boot) boot.mark('detectorReadyMs');
     let cam;
     try {
-      cam = o.camera || (await openCamera());
+      cam = o.camera || (await openCamera(o.onFirstFrame));
     } catch (e) {
       if (own && det.close) det.close();
       throw e;
     }
     const canvas = document.createElement('canvas');
-    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
+    const step = makeTick({ machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
@@ -1275,6 +1297,7 @@ const Photo = (() => {
 
   async function send(doc, blob, opts) {
     const o = Object.assign({}, DEFAULTS, opts || {});
+    const canSend = o.canSend || (() => true);
     const want = typeof o.text === 'string' && o.text.trim() !== '' ? o.text : null;
     let sentText = null;
     let textWhy = null;
@@ -1310,6 +1333,7 @@ const Photo = (() => {
     const many = () => !!sendWhy && sendWhy.startsWith('many-send');
     async function attempt() {
       while (tries < o.tries) {
+        if (!canSend()) return { ok: false, why: 'ended' };
         const p = inputOf(doc);
         if (p.why) return { ok: false, why: p.why };
         input = p.input;
@@ -1319,12 +1343,14 @@ const Photo = (() => {
           const d = await drop(doc, o);
           dropped += d.pressed;
           left = d.left;
+          if (!canSend()) return { ok: false, why: 'ended' };
           if (d.left > 0) return { ok: false, why: 'draft-left' };
           put(input, blob);
           puts++;
         }
-        const ready = await until(() => landed() || pressable() || many(), now() + o.landMs, o.pollMs);
+        const ready = await until(() => landed() || !canSend() || pressable() || many(), now() + o.landMs, o.pollMs);
         if (landed()) return { ok: true, why: 'landed' };
+        if (!canSend()) return { ok: false, why: 'ended' };
         if (many()) return { ok: false, why: sendWhy };
         if (!ready || typeof ready.click !== 'function') continue;
         const n = drops(doc).length;
@@ -1342,7 +1368,8 @@ const Photo = (() => {
             await sleep(o.textWaitMs);
             if (!(f.isConnected && f.value === want)) textWhy = 'not-taken';
           }
-          b = await until(() => pressable() || many(), now() + o.landMs, o.pollMs);
+          b = await until(() => !canSend() || pressable() || many(), now() + o.landMs, o.pollMs);
+          if (!canSend()) return { ok: false, why: 'ended' };
           if (many()) return { ok: false, why: sendWhy };
           if (!b || typeof b.click !== 'function') continue;
           const n2 = drops(doc).length;
@@ -1354,10 +1381,13 @@ const Photo = (() => {
           else if (textWhy === null) textWhy = 'not-taken';
           textMs = Math.round(now() - tt);
         }
+        if (!canSend()) return { ok: false, why: 'ended' };
         if (pressMs === null) pressMs = Math.round(now() - t0);
         b.click();
         clicks++;
-        if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
+        await until(() => landed() || !canSend(), now() + o.landMs, o.pollMs);
+        if (landed()) return { ok: true, why: 'landed' };
+        if (!canSend()) return { ok: false, why: 'ended' };
       }
       return { ok: false, why: seen ? 'timeout' : 'no-send' };
     }
@@ -1381,7 +1411,7 @@ const Photo = (() => {
       });
       textLanded = !!(await until(has, now() + o.textWaitMs, o.pollMs));
     }
-    const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: sentText } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
+    const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: clicks > 0 ? sentText : null } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
       textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {});
     return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, more);
   }
@@ -1658,6 +1688,7 @@ const Lifecycle = (() => {
   'use strict';
 
   const DEFAULTS = Object.freeze({
+    openCall: true,
     tickMs: 1000,
     callWaitMs: 20000,
     graceMs: 60000,
@@ -1665,6 +1696,8 @@ const Lifecycle = (() => {
     ghostMs: 30000,
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
+  const OPENED_KEY = 'ipad-frame-js:opened';
+  const OPEN_WINDOW_MS = 60000;
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
@@ -1721,6 +1754,8 @@ const Lifecycle = (() => {
     let state = 'wait';
     let logged = false;
     let pressedAt = null;
+    let openPending = o.openCall !== false && o.openNow !== false;
+    let openUntil = typeof o.openUntil === 'number' ? o.openUntil : null;
     let curtain = null;
     let near = false;
     let nearDone = false;
@@ -1766,6 +1801,7 @@ const Lifecycle = (() => {
       if (live && state === 'wait') {
         state = 'call';
         pressedAt = null;
+        openPending = false;
         nearDone = true;
         acts.push('call:start');
       } else if (state === 'call' && (!inCall || ghostLong)) {
@@ -1781,7 +1817,13 @@ const Lifecycle = (() => {
         acts.push('press:late');
       }
       const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
-      if (key && !fired.has(key)) {
+      const due = key !== null && !fired.has(key);
+      if (openPending && openUntil !== null && !(typeof wall === 'number' && wall < openUntil)) openPending = false;
+      if (openPending && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady) {
+        if (due) pendingKey = key;
+        pressedAt = t;
+        acts.push('press:open');
+      } else if (due) {
         if (state === 'call') {
           remember(key);
           acts.push('skip:time:in-call');
@@ -1823,6 +1865,7 @@ const Lifecycle = (() => {
     }
 
     function pressed() {
+      openPending = false;
       if (pendingKey !== null) remember(pendingKey);
       pendingKey = null;
     }
@@ -1831,6 +1874,13 @@ const Lifecycle = (() => {
       pendingKey = null;
       if (state === 'wait') pressedAt = null;
       return curtainActs([]);
+    }
+
+    function reopen(wall) {
+      if (o.openCall === false || state !== 'wait' || pressedAt !== null || typeof wall !== 'number' || !isFinite(wall)) return false;
+      openPending = true;
+      openUntil = wall + OPEN_WINDOW_MS;
+      return true;
     }
 
     return {
@@ -1842,11 +1892,18 @@ const Lifecycle = (() => {
       lower,
       pressed,
       pressFailed,
+      reopen,
       get state() {
         return state;
       },
       get pressing() {
         return pressedAt !== null;
+      },
+      get openPending() {
+        return openPending;
+      },
+      get openUntil() {
+        return openUntil;
       },
       get stuck() {
         return stuck;
@@ -1935,12 +1992,45 @@ const Lifecycle = (() => {
     };
   }
 
+  function sessionOpened(g, wall) {
+    let s = null;
+    try {
+      s = g.sessionStorage || null;
+    } catch (e) {
+      s = null;
+    }
+    const launch = (at) => ({ open: 'launch', until: at + OPEN_WINDOW_MS });
+    if (!s) return launch(wall);
+    let v = null;
+    try {
+      v = s.getItem(OPENED_KEY);
+    } catch (e) {
+      return launch(wall);
+    }
+    if (v === null || v === undefined) {
+      try {
+        s.setItem(OPENED_KEY, String(wall));
+      } catch (e) {
+      }
+      return launch(wall);
+    }
+    const at = /^\d+$/.test(String(v)) ? Number(v) : NaN;
+    if (wall - at >= 0 && wall - at < OPEN_WINDOW_MS) return launch(at);
+    return { open: 'reload', until: null };
+  }
+
   function start(frame, extra) {
     const g = globalThis;
     const doc = g.document;
     if (!doc || !doc.documentElement || typeof doc.querySelectorAll !== 'function' || typeof g.MutationObserver !== 'function' ||
       !g.location || typeof g.setInterval !== 'function') return null;
     if (g.__FRAME_LIFE__) return g.__FRAME_LIFE__;
+    const now = () => g.performance.now();
+    const boot = { detections: 0, faceHits: 0, nearFrontalHits: 0 };
+    const markBoot = (name, t) => {
+      if (boot[name] === undefined) boot[name] = Math.round(t ?? now());
+    };
+    markBoot('lifecycleStartMs');
     const cfg = (frame && frame.config) || {};
     const x = extra || {};
     const rec = {
@@ -1958,6 +2048,8 @@ const Lifecycle = (() => {
       fault: null,
       remarks: 0,
       errors: [],
+      lastVoice: null,
+      boot,
     };
     g.__FRAME_LIFE__ = rec;
     const err = (where, e) => push(rec.errors, where + ': ' + msg(e));
@@ -1978,9 +2070,16 @@ const Lifecycle = (() => {
     } catch (e) {
       err('marks', e);
     }
-    const view = () => {
-      const r = Call.find(doc).reason;
-      return { logged: r !== 'none', inCall: r === 'in-call', live: r === 'in-call' && endButtons(doc).live.length > 0 };
+    const view = (checkOpen = false) => {
+      const { button, reason: r } = Call.find(doc);
+      if (rec.kind === 'muse' && boot.callButtonSeenMs === undefined) {
+        const buttonReason = r === 'in-call' ? Call.find(doc, undefined, []).reason : r;
+        if (buttonReason !== 'none') markBoot('callButtonSeenMs');
+      }
+      const callReady = checkOpen && r === 'ok' && !button.matches(':disabled') && !button.closest('[aria-hidden="true"], [inert], [hidden]') &&
+        (button.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
+          (button.getClientRects().length > 0 && g.getComputedStyle(button).visibility === 'visible'));
+      return { logged: r !== 'none', inCall: r === 'in-call', live: r === 'in-call' && endButtons(doc).live.length > 0, callReady };
     };
     let fault = null;
     let stalled = false;
@@ -1994,17 +2093,22 @@ const Lifecycle = (() => {
 
     const root = doc.documentElement;
     const curtain = Curtain.create(doc);
-    const mo = { times: cfg.times, fired: sessionFired(g) };
+    const opened = sessionOpened(g, Date.now());
+    const mo = { times: cfg.times, openCall: cfg.openCall, openNow: opened.open === 'launch', openUntil: opened.until, fired: sessionFired(g) };
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
+    rec.open = opened.open;
+    rec.openUntil = machine.openUntil;
+    rec.shows = 0;
+    rec.lastShow = null;
     const setFault = () => {
       rec.fault = faultOf(fault, stalled, machine.stuck);
     };
     if (machine.bad.length) err('times', '読めない時刻 ' + machine.bad.join('・'));
-    const now = () => g.performance.now();
     let presence = null;
     let camera = null;
     let listen = null;
+    let activeCall = null;
     let busy = false;
     let hold = null;
     rec.state = 'wait';
@@ -2050,11 +2154,13 @@ const Lifecycle = (() => {
     }
 
     let self = null;
-    async function shootFlow(hit) {
+    async function shootFlow(hit, inSameCall) {
+      if (!inSameCall()) return;
       const t0 = now();
       if (self && (self.until === null || t0 <= self.until) && hit && hit.key && Listen.clean(hit.text).includes(self.flat)) {
         const end = t0 + SELF_WAIT_MS;
-        while (!Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
+        while (inSameCall() && !Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
+        if (!inSameCall()) return;
         if (Listen.withPhoto(hit.key)) {
           rec.selfSkips++;
           return;
@@ -2077,10 +2183,14 @@ const Lifecycle = (() => {
         let gopts;
         if (h) {
           let id = null;
-          await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
+          const ready = await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
           g.clearTimeout(id);
-          if (rec.state !== 'call' || hold !== h) {
+          if (!inSameCall() || hold !== h) {
             shot.why = 'ended';
+            return;
+          }
+          if (ready === undefined) {
+            shot.why = 'hold-timeout';
             return;
           }
           gopts = h.opts();
@@ -2100,7 +2210,7 @@ const Lifecycle = (() => {
           shot.settleMs = got.settleMs;
           shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));
         }
-        if (rec.state !== 'call') {
+        if (!inSameCall()) {
           shot.why = 'ended';
           return;
         }
@@ -2110,7 +2220,7 @@ const Lifecycle = (() => {
         if (mine) self = mine;
         let r = null;
         try {
-          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text });
+          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text, canSend: inSameCall });
         } finally {
           if (mine && self === mine) {
             if (r && r.clicks > 0) mine.until = now() + SELF_MS;
@@ -2136,7 +2246,7 @@ const Lifecycle = (() => {
           shot.left = r.left;
           err('photo', '下書きが ' + r.left + ' 枚残った（' + r.why + '）');
         }
-        if (r.ok && rec.state === 'call') {
+        if (r.ok && inSameCall()) {
           if (cfg.chime === true) Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
           if (cfg.overlay === true && Overlay.show(got.blob, { doc }).shown) rec.overlays++;
         }
@@ -2150,29 +2260,40 @@ const Lifecycle = (() => {
 
     function apply(acts) {
       drain(acts, (a) => {
-        if (a === 'curtain:show') curtain.show();
-        else if (a === 'curtain:hide') curtain.hide();
-        else if (a === 'press:near' || a === 'press:time') {
+        if (a === 'curtain:show') {
+          curtain.show();
+          markBoot('curtainDownMs');
+        } else if (a === 'curtain:hide') {
+          const wasShown = curtain.shown;
+          curtain.hide();
+          if (wasShown) markBoot('curtainUpMs');
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time') {
           lock.hold(true);
+          const started = now();
           const r = Call.press(doc);
           push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
           if (r !== 'ok') return machine.pressFailed(now());
+          markBoot('pressedMs', started);
           machine.pressed();
         } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
         else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
         else if (a === 'call:start') {
+          const call = {};
+          activeCall = call;
+          const inSameCall = () => activeCall === call;
           rec.state = 'call';
           root.dataset.frameState = 'call';
           if (presence) presence.setInCall(true);
           holdStart();
           if (!listen) {
             try {
-              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit), onError: (e) => err('listen', e) });
+              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit, inSameCall), onError: (e) => err('listen', e) });
             } catch (e) {
               err('listen', e);
             }
           }
         } else if (a === 'call:end') {
+          activeCall = null;
           rec.state = 'wait';
           root.dataset.frameState = 'wait';
           if (presence) presence.setInCall(false);
@@ -2193,13 +2314,39 @@ const Lifecycle = (() => {
 
     const tick = () => {
       try {
-        apply(machine.observe(now(), Date.now(), view()));
+        apply(machine.observe(now(), Date.now(), view(machine.openPending)));
       } catch (e) {
         err('tick', e);
       }
     };
     tick();
     g.setInterval(tick, machine.options.tickMs);
+    let wasHidden = doc.visibilityState === 'hidden';
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', () => {
+        if (doc.visibilityState !== 'visible') {
+          wasHidden = true;
+          return;
+        }
+        if (!wasHidden) return;
+        wasHidden = false;
+        rec.shows++;
+        rec.lastShow = Date.now();
+        tick();
+        if (machine.reopen(Date.now())) {
+          rec.openUntil = machine.openUntil;
+          tick();
+        }
+      });
+    }
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('playing', (e) => {
+        const el = e && e.target;
+        if (!el || el.tagName !== 'AUDIO' || boot.pressedMs === undefined) return;
+        markBoot('voiceMs');
+        rec.lastVoice = Date.now();
+      }, true);
+    }
     try {
       new g.MutationObserver(tick).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled'] });
     } catch (e) {
@@ -2208,12 +2355,20 @@ const Lifecycle = (() => {
 
     (async () => {
       try {
-        camera = cfg.camera || (await Presence.openCamera());
+        const onFirstFrame = () => markBoot('firstFrameMs');
+        camera = cfg.camera || (await Presence.openCamera(onFirstFrame));
         holdStart();
         presence = await Presence.start({
           camera,
           detector: cfg.detector,
           baseUrl: cfg.baseUrl,
+          onFirstFrame: cfg.camera ? onFirstFrame : undefined,
+          boot: {
+            mark: markBoot,
+            count(name) {
+              if (boot.pressedMs === undefined) boot[name]++;
+            },
+          },
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
           onError: (e) => err('presence', e),
@@ -2234,7 +2389,7 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, sessionOpened, endButtons, drain, keepMarks, faultOf, beatStatus, start };
 })();
 const FRAME_CSS = "html[data-ipad-frame-lock][data-ipad-frame-call] {\n  -webkit-touch-callout: none !important;\n  -webkit-user-select: none !important;\n  user-select: none !important;\n  touch-action: none !important;\n}\nhtml[data-ipad-frame-call] body *:not([data-ipad-frame-surface]):not([data-ipad-frame-surface] *) {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-up] {\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  perspective: none !important;\n  transform-style: flat !important;\n  offset-path: none !important;\n  content-visibility: visible !important;\n  filter: none !important;\n  -webkit-backdrop-filter: none !important;\n  backdrop-filter: none !important;\n  contain: none !important;\n  container-type: normal !important;\n  will-change: auto !important;\n  clip-path: none !important;\n  -webkit-mask: none !important;\n  mask: none !important;\n  opacity: 1 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] {\n  position: fixed !important;\n  inset: 0 !important;\n  width: auto !important;\n  height: auto !important;\n  min-width: 0 !important;\n  min-height: 0 !important;\n  max-width: none !important;\n  max-height: none !important;\n  margin: 0 !important;\n  border-radius: 0 !important;\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  z-index: 2147483646 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] :is(button, [role=\"button\"]):not([data-ipad-frame-allow]),\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [role=\"status\"] {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] {\n  opacity: 1 !important;\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-allow] {\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\n";
 document.documentElement.dataset.frame = String(frame.version);

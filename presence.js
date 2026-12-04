@@ -39,7 +39,7 @@ const Presence = (() => {
     return { seen, near: seen && ratio >= o.nearWidth, frontal: seen && turn >= o.frontal, ratio, turn, score, x };
   }
 
-  function createMachine(opts) {
+  function createMachine(opts, boot) {
     const o = Object.freeze(Object.assign({}, DEFAULTS, opts || {}));
     let state = 'waiting';
     let inCall = false;
@@ -53,6 +53,14 @@ const Presence = (() => {
       lastObs = t;
       const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
       const any = js.some((j) => j.seen);
+      const cands = js.filter((j) => j.near && j.frontal);
+      if (boot && any) {
+        boot.mark('firstFaceMs');
+        boot.count('faceHits');
+        if (js.some((j) => j.near)) boot.mark('firstNearMs');
+        if (js.some((j) => j.frontal)) boot.mark('firstFrontalMs');
+        if (cands.length) boot.count('nearFrontalHits');
+      }
 
       if (state === 'lit') {
         if (any) lastFace = t;
@@ -64,7 +72,6 @@ const Presence = (() => {
         return null;
       }
 
-      const cands = js.filter((j) => j.near && j.frontal);
       tracks = tracks.filter((k) => t - k.lastHit <= o.graceMs);
       const pairs = [];
       tracks.forEach((k, i) =>
@@ -92,7 +99,10 @@ const Presence = (() => {
         k.obs = k.obs.filter((w) => w.t >= t - o.holdMs);
       });
       cands.forEach((c, j) => {
-        if (!usedC.has(j)) tracks.push({ start: t, lastHit: t, x: c.x, obs: [{ t, hit: true }] });
+        if (!usedC.has(j)) {
+          tracks.push({ start: t, lastHit: t, x: c.x, obs: [{ t, hit: true }] });
+          if (boot) boot.mark('nearFrontalStartMs');
+        }
       });
       const ready = tracks.some(
         (k) => k.lastHit === t && t - k.start >= o.holdMs && k.obs.filter((w) => w.hit).length / k.obs.length >= o.hitRatio,
@@ -228,7 +238,14 @@ const Presence = (() => {
     }
   }
 
-  async function openCamera() {
+  function watchFirstFrame(video, onFirstFrame) {
+    if (!video || !onFirstFrame) return;
+    if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(onFirstFrame);
+    else if (video.readyState === undefined || video.readyState >= 2) onFirstFrame();
+    else video.addEventListener('loadeddata', onFirstFrame, { once: true });
+  }
+
+  async function openCamera(onFirstFrame) {
     const md = navigator.mediaDevices;
     const c = { video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 5 } }, audio: false };
     const raw = globalThis.MediaDevices && MediaDevices.prototype.getUserMedia;
@@ -241,6 +258,7 @@ const Presence = (() => {
     v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none';
     try {
       document.documentElement.appendChild(v);
+      watchFirstFrame(v, onFirstFrame);
       await v.play();
     } catch (e) {
       for (const t of stream.getTracks()) t.stop();
@@ -258,7 +276,7 @@ const Presence = (() => {
   }
 
   function makeTick(p) {
-    const { machine, cam, det, canvas } = p;
+    const { machine, cam, det, canvas, boot } = p;
     const now = p.now || (() => performance.now());
     const stallMs = machine.options.stallMs;
     const g = canvas.getContext('2d');
@@ -319,6 +337,7 @@ const Presence = (() => {
           canvas.width = Math.round(vw * k);
           canvas.height = Math.round(vh * k);
           g.drawImage(v, 0, 0, canvas.width, canvas.height);
+          if (boot) boot.count('detections');
           faces = toFaces(det.detect(canvas));
           w = canvas.width;
         } catch (e) {
@@ -354,18 +373,21 @@ const Presence = (() => {
 
   async function start(opts) {
     const o = opts || {};
-    const machine = createMachine(o.options);
+    const boot = o.boot;
+    if (o.camera) watchFirstFrame(o.camera.video, o.onFirstFrame);
+    const machine = createMachine(o.options, boot);
     const own = !o.detector;
     const det = o.detector || (await loadDetector({ getFile: o.getFile, baseUrl: o.baseUrl, minScore: machine.options.minScore }));
+    if (boot) boot.mark('detectorReadyMs');
     let cam;
     try {
-      cam = o.camera || (await openCamera());
+      cam = o.camera || (await openCamera(o.onFirstFrame));
     } catch (e) {
       if (own && det.close) det.close();
       throw e;
     }
     const canvas = document.createElement('canvas');
-    const step = makeTick({ machine, cam, det, canvas, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
+    const step = makeTick({ machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onError: o.onError, onStall: o.onStall });
     const timer = setInterval(step.tick, 500);
     return {
       machine,

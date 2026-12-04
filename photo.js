@@ -349,6 +349,7 @@ const Photo = (() => {
 
   async function send(doc, blob, opts) {
     const o = Object.assign({}, DEFAULTS, opts || {});
+    const canSend = o.canSend || (() => true);
     const want = typeof o.text === 'string' && o.text.trim() !== '' ? o.text : null;
     let sentText = null;
     let textWhy = null;
@@ -384,6 +385,7 @@ const Photo = (() => {
     const many = () => !!sendWhy && sendWhy.startsWith('many-send');
     async function attempt() {
       while (tries < o.tries) {
+        if (!canSend()) return { ok: false, why: 'ended' };
         const p = inputOf(doc);
         if (p.why) return { ok: false, why: p.why };
         input = p.input;
@@ -393,12 +395,14 @@ const Photo = (() => {
           const d = await drop(doc, o);
           dropped += d.pressed;
           left = d.left;
+          if (!canSend()) return { ok: false, why: 'ended' };
           if (d.left > 0) return { ok: false, why: 'draft-left' };
           put(input, blob);
           puts++;
         }
-        const ready = await until(() => landed() || pressable() || many(), now() + o.landMs, o.pollMs);
+        const ready = await until(() => landed() || !canSend() || pressable() || many(), now() + o.landMs, o.pollMs);
         if (landed()) return { ok: true, why: 'landed' };
+        if (!canSend()) return { ok: false, why: 'ended' };
         if (many()) return { ok: false, why: sendWhy };
         if (!ready || typeof ready.click !== 'function') continue;
         const n = drops(doc).length;
@@ -416,7 +420,8 @@ const Photo = (() => {
             await sleep(o.textWaitMs);
             if (!(f.isConnected && f.value === want)) textWhy = 'not-taken';
           }
-          b = await until(() => pressable() || many(), now() + o.landMs, o.pollMs);
+          b = await until(() => !canSend() || pressable() || many(), now() + o.landMs, o.pollMs);
+          if (!canSend()) return { ok: false, why: 'ended' };
           if (many()) return { ok: false, why: sendWhy };
           if (!b || typeof b.click !== 'function') continue;
           const n2 = drops(doc).length;
@@ -428,10 +433,13 @@ const Photo = (() => {
           else if (textWhy === null) textWhy = 'not-taken';
           textMs = Math.round(now() - tt);
         }
+        if (!canSend()) return { ok: false, why: 'ended' };
         if (pressMs === null) pressMs = Math.round(now() - t0);
         b.click();
         clicks++;
-        if (await until(landed, now() + o.landMs, o.pollMs)) return { ok: true, why: 'landed' };
+        await until(() => landed() || !canSend(), now() + o.landMs, o.pollMs);
+        if (landed()) return { ok: true, why: 'landed' };
+        if (!canSend()) return { ok: false, why: 'ended' };
       }
       return { ok: false, why: seen ? 'timeout' : 'no-send' };
     }
@@ -455,7 +463,7 @@ const Photo = (() => {
       });
       textLanded = !!(await until(has, now() + o.textWaitMs, o.pollMs));
     }
-    const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: sentText } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
+    const more = Object.assign({}, left > 0 ? { left } : {}, want ? { text: clicks > 0 ? sentText : null } : {}, want && textWhy && clicks > 0 ? { textWhy } : {},
       textMs !== null ? { textMs } : {}, textLanded !== null ? { textLanded } : {});
     return Object.assign({ ok: r.ok, why: r.why, tries, clicks, dropped, ms: Math.round(now() - t0), pressMs }, more);
   }

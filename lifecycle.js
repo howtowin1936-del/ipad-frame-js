@@ -2,6 +2,7 @@ const Lifecycle = (() => {
   'use strict';
 
   const DEFAULTS = Object.freeze({
+    openCall: true,
     tickMs: 1000,
     callWaitMs: 20000,
     graceMs: 60000,
@@ -9,6 +10,8 @@ const Lifecycle = (() => {
     ghostMs: 30000,
   });
   const FIRED_KEY = 'ipad-frame-js:fired';
+  const OPENED_KEY = 'ipad-frame-js:opened';
+  const OPEN_WINDOW_MS = 60000;
   const MAX_LIST = 50;
   const MAX_REMARKS = 50;
   const HOLD_WAIT_MS = 8000;
@@ -65,6 +68,8 @@ const Lifecycle = (() => {
     let state = 'wait';
     let logged = false;
     let pressedAt = null;
+    let openPending = o.openCall !== false && o.openNow !== false;
+    let openUntil = typeof o.openUntil === 'number' ? o.openUntil : null;
     let curtain = null;
     let near = false;
     let nearDone = false;
@@ -110,6 +115,7 @@ const Lifecycle = (() => {
       if (live && state === 'wait') {
         state = 'call';
         pressedAt = null;
+        openPending = false;
         nearDone = true;
         acts.push('call:start');
       } else if (state === 'call' && (!inCall || ghostLong)) {
@@ -125,7 +131,13 @@ const Lifecycle = (() => {
         acts.push('press:late');
       }
       const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
-      if (key && !fired.has(key)) {
+      const due = key !== null && !fired.has(key);
+      if (openPending && openUntil !== null && !(typeof wall === 'number' && wall < openUntil)) openPending = false;
+      if (openPending && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady) {
+        if (due) pendingKey = key;
+        pressedAt = t;
+        acts.push('press:open');
+      } else if (due) {
         if (state === 'call') {
           remember(key);
           acts.push('skip:time:in-call');
@@ -167,6 +179,7 @@ const Lifecycle = (() => {
     }
 
     function pressed() {
+      openPending = false;
       if (pendingKey !== null) remember(pendingKey);
       pendingKey = null;
     }
@@ -175,6 +188,13 @@ const Lifecycle = (() => {
       pendingKey = null;
       if (state === 'wait') pressedAt = null;
       return curtainActs([]);
+    }
+
+    function reopen(wall) {
+      if (o.openCall === false || state !== 'wait' || pressedAt !== null || typeof wall !== 'number' || !isFinite(wall)) return false;
+      openPending = true;
+      openUntil = wall + OPEN_WINDOW_MS;
+      return true;
     }
 
     return {
@@ -186,11 +206,18 @@ const Lifecycle = (() => {
       lower,
       pressed,
       pressFailed,
+      reopen,
       get state() {
         return state;
       },
       get pressing() {
         return pressedAt !== null;
+      },
+      get openPending() {
+        return openPending;
+      },
+      get openUntil() {
+        return openUntil;
       },
       get stuck() {
         return stuck;
@@ -279,12 +306,45 @@ const Lifecycle = (() => {
     };
   }
 
+  function sessionOpened(g, wall) {
+    let s = null;
+    try {
+      s = g.sessionStorage || null;
+    } catch (e) {
+      s = null;
+    }
+    const launch = (at) => ({ open: 'launch', until: at + OPEN_WINDOW_MS });
+    if (!s) return launch(wall);
+    let v = null;
+    try {
+      v = s.getItem(OPENED_KEY);
+    } catch (e) {
+      return launch(wall);
+    }
+    if (v === null || v === undefined) {
+      try {
+        s.setItem(OPENED_KEY, String(wall));
+      } catch (e) {
+      }
+      return launch(wall);
+    }
+    const at = /^\d+$/.test(String(v)) ? Number(v) : NaN;
+    if (wall - at >= 0 && wall - at < OPEN_WINDOW_MS) return launch(at);
+    return { open: 'reload', until: null };
+  }
+
   function start(frame, extra) {
     const g = globalThis;
     const doc = g.document;
     if (!doc || !doc.documentElement || typeof doc.querySelectorAll !== 'function' || typeof g.MutationObserver !== 'function' ||
       !g.location || typeof g.setInterval !== 'function') return null;
     if (g.__FRAME_LIFE__) return g.__FRAME_LIFE__;
+    const now = () => g.performance.now();
+    const boot = { detections: 0, faceHits: 0, nearFrontalHits: 0 };
+    const markBoot = (name, t) => {
+      if (boot[name] === undefined) boot[name] = Math.round(t ?? now());
+    };
+    markBoot('lifecycleStartMs');
     const cfg = (frame && frame.config) || {};
     const x = extra || {};
     const rec = {
@@ -302,6 +362,8 @@ const Lifecycle = (() => {
       fault: null,
       remarks: 0,
       errors: [],
+      lastVoice: null,
+      boot,
     };
     g.__FRAME_LIFE__ = rec;
     const err = (where, e) => push(rec.errors, where + ': ' + msg(e));
@@ -322,9 +384,16 @@ const Lifecycle = (() => {
     } catch (e) {
       err('marks', e);
     }
-    const view = () => {
-      const r = Call.find(doc).reason;
-      return { logged: r !== 'none', inCall: r === 'in-call', live: r === 'in-call' && endButtons(doc).live.length > 0 };
+    const view = (checkOpen = false) => {
+      const { button, reason: r } = Call.find(doc);
+      if (rec.kind === 'muse' && boot.callButtonSeenMs === undefined) {
+        const buttonReason = r === 'in-call' ? Call.find(doc, undefined, []).reason : r;
+        if (buttonReason !== 'none') markBoot('callButtonSeenMs');
+      }
+      const callReady = checkOpen && r === 'ok' && !button.matches(':disabled') && !button.closest('[aria-hidden="true"], [inert], [hidden]') &&
+        (button.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
+          (button.getClientRects().length > 0 && g.getComputedStyle(button).visibility === 'visible'));
+      return { logged: r !== 'none', inCall: r === 'in-call', live: r === 'in-call' && endButtons(doc).live.length > 0, callReady };
     };
     let fault = null;
     let stalled = false;
@@ -338,17 +407,22 @@ const Lifecycle = (() => {
 
     const root = doc.documentElement;
     const curtain = Curtain.create(doc);
-    const mo = { times: cfg.times, fired: sessionFired(g) };
+    const opened = sessionOpened(g, Date.now());
+    const mo = { times: cfg.times, openCall: cfg.openCall, openNow: opened.open === 'launch', openUntil: opened.until, fired: sessionFired(g) };
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
+    rec.open = opened.open;
+    rec.openUntil = machine.openUntil;
+    rec.shows = 0;
+    rec.lastShow = null;
     const setFault = () => {
       rec.fault = faultOf(fault, stalled, machine.stuck);
     };
     if (machine.bad.length) err('times', '読めない時刻 ' + machine.bad.join('・'));
-    const now = () => g.performance.now();
     let presence = null;
     let camera = null;
     let listen = null;
+    let activeCall = null;
     let busy = false;
     let hold = null;
     rec.state = 'wait';
@@ -394,11 +468,13 @@ const Lifecycle = (() => {
     }
 
     let self = null;
-    async function shootFlow(hit) {
+    async function shootFlow(hit, inSameCall) {
+      if (!inSameCall()) return;
       const t0 = now();
       if (self && (self.until === null || t0 <= self.until) && hit && hit.key && Listen.clean(hit.text).includes(self.flat)) {
         const end = t0 + SELF_WAIT_MS;
-        while (!Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
+        while (inSameCall() && !Listen.withPhoto(hit.key) && now() < end) await new Promise((r) => g.setTimeout(r, 50));
+        if (!inSameCall()) return;
         if (Listen.withPhoto(hit.key)) {
           rec.selfSkips++;
           return;
@@ -421,10 +497,14 @@ const Lifecycle = (() => {
         let gopts;
         if (h) {
           let id = null;
-          await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
+          const ready = await Promise.race([h.ready, new Promise((r) => (id = g.setTimeout(r, HOLD_WAIT_MS)))]);
           g.clearTimeout(id);
-          if (rec.state !== 'call' || hold !== h) {
+          if (!inSameCall() || hold !== h) {
             shot.why = 'ended';
+            return;
+          }
+          if (ready === undefined) {
+            shot.why = 'hold-timeout';
             return;
           }
           gopts = h.opts();
@@ -444,7 +524,7 @@ const Lifecycle = (() => {
           shot.settleMs = got.settleMs;
           shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));
         }
-        if (rec.state !== 'call') {
+        if (!inSameCall()) {
           shot.why = 'ended';
           return;
         }
@@ -454,7 +534,7 @@ const Lifecycle = (() => {
         if (mine) self = mine;
         let r = null;
         try {
-          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text });
+          r = await Photo.send(doc, got.blob, { pollMs: SEND_POLL_MS, text, canSend: inSameCall });
         } finally {
           if (mine && self === mine) {
             if (r && r.clicks > 0) mine.until = now() + SELF_MS;
@@ -480,7 +560,7 @@ const Lifecycle = (() => {
           shot.left = r.left;
           err('photo', '下書きが ' + r.left + ' 枚残った（' + r.why + '）');
         }
-        if (r.ok && rec.state === 'call') {
+        if (r.ok && inSameCall()) {
           if (cfg.chime === true) Chime.play().then((c) => push(rec.chimes, c.why), (e) => push(rec.chimes, 'error: ' + msg(e)));
           if (cfg.overlay === true && Overlay.show(got.blob, { doc }).shown) rec.overlays++;
         }
@@ -494,29 +574,40 @@ const Lifecycle = (() => {
 
     function apply(acts) {
       drain(acts, (a) => {
-        if (a === 'curtain:show') curtain.show();
-        else if (a === 'curtain:hide') curtain.hide();
-        else if (a === 'press:near' || a === 'press:time') {
+        if (a === 'curtain:show') {
+          curtain.show();
+          markBoot('curtainDownMs');
+        } else if (a === 'curtain:hide') {
+          const wasShown = curtain.shown;
+          curtain.hide();
+          if (wasShown) markBoot('curtainUpMs');
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time') {
           lock.hold(true);
+          const started = now();
           const r = Call.press(doc);
           push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
           if (r !== 'ok') return machine.pressFailed(now());
+          markBoot('pressedMs', started);
           machine.pressed();
         } else if (a === 'press:late') push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
         else if (a.startsWith('skip:')) push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
         else if (a === 'call:start') {
+          const call = {};
+          activeCall = call;
+          const inSameCall = () => activeCall === call;
           rec.state = 'call';
           root.dataset.frameState = 'call';
           if (presence) presence.setInCall(true);
           holdStart();
           if (!listen) {
             try {
-              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit), onError: (e) => err('listen', e) });
+              listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit, inSameCall), onError: (e) => err('listen', e) });
             } catch (e) {
               err('listen', e);
             }
           }
         } else if (a === 'call:end') {
+          activeCall = null;
           rec.state = 'wait';
           root.dataset.frameState = 'wait';
           if (presence) presence.setInCall(false);
@@ -537,13 +628,39 @@ const Lifecycle = (() => {
 
     const tick = () => {
       try {
-        apply(machine.observe(now(), Date.now(), view()));
+        apply(machine.observe(now(), Date.now(), view(machine.openPending)));
       } catch (e) {
         err('tick', e);
       }
     };
     tick();
     g.setInterval(tick, machine.options.tickMs);
+    let wasHidden = doc.visibilityState === 'hidden';
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', () => {
+        if (doc.visibilityState !== 'visible') {
+          wasHidden = true;
+          return;
+        }
+        if (!wasHidden) return;
+        wasHidden = false;
+        rec.shows++;
+        rec.lastShow = Date.now();
+        tick();
+        if (machine.reopen(Date.now())) {
+          rec.openUntil = machine.openUntil;
+          tick();
+        }
+      });
+    }
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('playing', (e) => {
+        const el = e && e.target;
+        if (!el || el.tagName !== 'AUDIO' || boot.pressedMs === undefined) return;
+        markBoot('voiceMs');
+        rec.lastVoice = Date.now();
+      }, true);
+    }
     try {
       new g.MutationObserver(tick).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled'] });
     } catch (e) {
@@ -552,12 +669,20 @@ const Lifecycle = (() => {
 
     (async () => {
       try {
-        camera = cfg.camera || (await Presence.openCamera());
+        const onFirstFrame = () => markBoot('firstFrameMs');
+        camera = cfg.camera || (await Presence.openCamera(onFirstFrame));
         holdStart();
         presence = await Presence.start({
           camera,
           detector: cfg.detector,
           baseUrl: cfg.baseUrl,
+          onFirstFrame: cfg.camera ? onFirstFrame : undefined,
+          boot: {
+            mark: markBoot,
+            count(name) {
+              if (boot.pressedMs === undefined) boot[name]++;
+            },
+          },
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
           onError: (e) => err('presence', e),
@@ -578,5 +703,5 @@ const Lifecycle = (() => {
     return rec;
   }
 
-  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, endButtons, drain, keepMarks, faultOf, beatStatus, start };
+  return { DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, sessionOpened, endButtons, drain, keepMarks, faultOf, beatStatus, start };
 })();

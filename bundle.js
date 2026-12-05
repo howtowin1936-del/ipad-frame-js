@@ -1923,6 +1923,7 @@ const Lifecycle = (() => {
   const OPEN_WINDOW_MS = 60000;
   const BOOT_QUIET_MS = 300000;
   const PRESENCE_WAIT_MS = 15000;
+  const PRESENCE_RETRY_MS = Object.freeze([15000, 30000, 60000]);
   const SCENE_WAIT_MS = 8000;
   const UNMUTE_CHECK_MS = 1000;
   const MAX_LIST = 50;
@@ -2300,6 +2301,7 @@ const Lifecycle = (() => {
       kind: null,
       state: null,
       presence: 'off',
+      presenceTries: 0,
       presenceFiles: null,
       hold: 'off:wait',
       presses: [],
@@ -2389,6 +2391,8 @@ const Lifecycle = (() => {
     let voiceBeforeCall = false;
     let presenceStarted = false;
     let presenceTimer;
+    let presenceRetryAt = null;
+    let presenceLastErr = null;
     let busy = false;
     let presendAfter = 0;
     let presending = null;
@@ -2781,7 +2785,12 @@ const Lifecycle = (() => {
 
     const presenceDeadline = startedAt + PRESENCE_WAIT_MS;
     function maybeStartPresence() {
-      if (!presenceLate || presenceStarted || doc.visibilityState === 'hidden') return;
+      if (presenceStarted || doc.visibilityState === 'hidden') return;
+      if (presenceRetryAt !== null) {
+        if (now() >= presenceRetryAt) startPresence();
+        return;
+      }
+      if (!presenceLate) return;
       if (now() >= presenceDeadline ||
           (!machine.openPending && !openPressWaiting && boot.callButtonReadyMs !== undefined)) startPresence();
     }
@@ -2845,10 +2854,11 @@ const Lifecycle = (() => {
       presenceStarted = true;
       g.clearTimeout(presenceTimer);
       rec.presence = 'off';
+      rec.presenceTries++;
       markBoot('presenceStartMs');
       try {
         const onFirstFrame = () => markBoot('firstFrameMs');
-        camera = cfg.camera || (await Presence.openCamera(onFirstFrame));
+        camera = cfg.camera || camera || (await Presence.openCamera(onFirstFrame));
         holdStart();
         presence = await Presence.start({
           camera,
@@ -2874,12 +2884,19 @@ const Lifecycle = (() => {
           },
         });
         rec.presence = 'on';
+        presenceRetryAt = null;
+        fault = null;
+        setFault();
         if (machine.state === 'call') presence.setInCall(true);
       } catch (e) {
         fault = 'presence';
         setFault();
         rec.presence = 'failed';
-        err('presence', e);
+        const m = msg(e);
+        if (m !== presenceLastErr) err('presence', e);
+        presenceLastErr = m;
+        presenceRetryAt = now() + PRESENCE_RETRY_MS[Math.min(rec.presenceTries, PRESENCE_RETRY_MS.length) - 1];
+        presenceStarted = false;
       }
     }
     if (presenceLate) {

@@ -697,6 +697,8 @@ const Lifecycle = (() => {
         shot.grabMs = Math.round(now() - t0);
         shot.width = got.width;
         shot.height = got.height;
+        shot.bytes = got.blob && typeof got.blob.size === 'number' ? got.blob.size : null;
+        if (typeof got.quality === 'number') shot.quality = got.quality;
         if (typeof got.settleMs === 'number') {
           shot.settleMs = got.settleMs;
           shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));

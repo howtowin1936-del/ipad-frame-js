@@ -1142,9 +1142,11 @@ const Photo = (() => {
   const wrote = new Set();
   const flat = (s) => String(s == null ? '' : s).normalize('NFKC').replace(/\s+/g, '');
   const DEFAULTS = Object.freeze({
-    long: 1280,
-    short: 960,
-    quality: 0.85,
+    long: 640,
+    short: 480,
+    quality: 0.7,
+    maxBytes: 45000,
+    minQuality: 0.2,
     raise: Object.freeze({ width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 15 } }),
     frameWaitMs: 1200,
     settleMs: 3000,
@@ -1305,9 +1307,15 @@ const Photo = (() => {
       canvas.height = f.height;
       canvas.getContext('2d').drawImage(src, 0, 0, f.width, f.height);
       if (o.sample) out.frame = o.sample(canvas);
-      const blob = await within(new Promise((res, rej) =>
-        canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', o.quality)), o.encodeMs, 'toBlob');
-      return Object.assign(out, { blob, width: f.width, height: f.height });
+      const enc = (q) => within(new Promise((res, rej) =>
+        canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', q)), o.encodeMs, 'toBlob');
+      let q = o.quality;
+      let blob = await enc(q);
+      while (o.maxBytes > 0 && blob.size > o.maxBytes && q - 0.1 >= o.minQuality - 1e-9) {
+        q = Math.round((q - 0.1) * 10) / 10;
+        blob = await enc(q);
+      }
+      return Object.assign(out, { blob, width: f.width, height: f.height, quality: q });
     } finally {
       canvas.width = 0;
       canvas.height = 0;
@@ -2605,6 +2613,8 @@ const Lifecycle = (() => {
         shot.grabMs = Math.round(now() - t0);
         shot.width = got.width;
         shot.height = got.height;
+        shot.bytes = got.blob && typeof got.blob.size === 'number' ? got.blob.size : null;
+        if (typeof got.quality === 'number') shot.quality = got.quality;
         if (typeof got.settleMs === 'number') {
           shot.settleMs = got.settleMs;
           shot.light = [got.light0, got.light1].map((x) => (typeof x === 'number' ? Math.round(x) : null));

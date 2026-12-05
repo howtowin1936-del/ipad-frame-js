@@ -381,7 +381,7 @@ const Lifecycle = (() => {
     markBoot('lifecycleStartMs', startedAt);
     const cfg = (frame && frame.config) || {};
     const presenceLate = cfg.presenceLate !== false;
-    const presend = cfg.presend !== false;
+    const presend = cfg.presend === true;
     const p = {};
     for (const [key, value] of Object.entries(PRESEND_DEFAULTS)) {
       const min = key === 'presendSampleMs' ? 1 : 0;

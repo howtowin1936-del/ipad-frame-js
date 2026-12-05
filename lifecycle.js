@@ -660,7 +660,7 @@ const Lifecycle = (() => {
         shot.why = 'busy';
         return;
       }
-      await sendPhoto(shot, cfg.photoText === false ? null : text, call, t0);
+      await sendPhoto(shot, cfg.photoText === true ? text : null, call, t0);
     }
 
     async function sendPhoto(shot, text, call, t0, candidate = null) {

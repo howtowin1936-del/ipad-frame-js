@@ -106,7 +106,7 @@ const Lifecycle = (() => {
     let stuck = false;
 
     function curtainActs(acts) {
-      const want = state === 'wait' && logged && pressedAt === null;
+      const want = state === 'wait' && (logged || pressedAt !== null);
       if (want !== curtain) {
         curtain = want;
         acts.push(want ? 'curtain:show' : 'curtain:hide');
@@ -210,15 +210,6 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
-    function tap(t) {
-      const acts = [];
-      if (typeof t === 'number' && isFinite(t) && state === 'wait' && logged && pressedAt === null && curtain === true) {
-        pressedAt = t;
-        acts.push('press:tap');
-      }
-      return curtainActs(acts);
-    }
-
     function pressed() {
       openPending = false;
       if (pendingKey !== null) remember(pendingKey);
@@ -246,7 +237,6 @@ const Lifecycle = (() => {
       seen,
       lift,
       lower,
-      tap,
       pressed,
       pressFailed,
       reopen,
@@ -255,9 +245,6 @@ const Lifecycle = (() => {
       },
       get pressing() {
         return pressedAt !== null;
-      },
-      get curtain() {
-        return curtain;
       },
       get openPending() {
         return openPending;
@@ -408,7 +395,6 @@ const Lifecycle = (() => {
       presence: 'off',
       presenceTries: 0,
       presenceFiles: null,
-      revives: [],
       hold: 'off:wait',
       presses: [],
       shots: [],
@@ -466,15 +452,7 @@ const Lifecycle = (() => {
     if (rec.kind !== 'muse') return rec;
 
     const root = doc.documentElement;
-    const curtain = Curtain.create(doc, {
-      onTap: () => {
-        try {
-          apply(machine.tap(now()));
-        } catch (e) {
-          err('tap', e);
-        }
-      },
-    });
+    const curtain = Curtain.create(doc);
     const wall0 = Date.now();
     const opened = sessionOpened(g, wall0);
     const locked = cfg.locked === true;
@@ -503,7 +481,6 @@ const Lifecycle = (() => {
     let activeCall = null;
     let openPressWaiting = false;
     let voiceBeforeCall = false;
-    let awaitingWindow = false;
     let presenceStarted = false;
     let presenceTimer;
     let presenceRetryAt = null;
@@ -555,15 +532,6 @@ const Lifecycle = (() => {
         },
         (e) => err('hold', e),
       );
-    }
-
-    function reviveCamera() {
-      if (!presence || typeof presence.revive !== 'function') return;
-      try {
-        presence.revive('wait');
-      } catch (e) {
-        err('presence', e);
-      }
     }
 
     function allowScene(call) {
@@ -840,15 +808,14 @@ const Lifecycle = (() => {
           curtain.show();
           markBoot('curtainDownMs');
         } else if (a === 'curtain:hide') {
-          if (machine.curtain === true) return null;
           const wasShown = curtain.shown;
           curtain.hide();
-          if (wasShown) markBoot('curtainUpMs');
-          if (wasShown && !machine.pressing) {
+          if (wasShown) {
+            markBoot('curtainUpMs');
             openPressWaiting = false;
             allowScene(activeCall);
           }
-        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap') {
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time') {
           lock.hold(true);
           voiceBeforeCall = false;
           const started = now();
@@ -857,14 +824,11 @@ const Lifecycle = (() => {
           if (r !== 'ok') return machine.pressFailed(now());
           markBoot('pressedMs', started);
           openPressWaiting = a === 'press:open';
-          awaitingWindow = true;
           machine.pressed();
         } else if (a === 'press:late') {
           openPressWaiting = false;
           voiceBeforeCall = false;
-          awaitingWindow = false;
           push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
-          reviveCamera();
         } else if (a.startsWith('skip:')) {
           push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
         } else if (a === 'call:start') {
@@ -873,14 +837,11 @@ const Lifecycle = (() => {
             holdReady: false, sceneAllowed: false, sceneTimer: undefined,
           };
           activeCall = call;
-          markBoot('callStartMs');
-          if (awaitingWindow) openPressWaiting = false;
           if (presend) {
-            if (voiceBeforeCall || awaitingWindow) allowScene(call);
+            if (voiceBeforeCall) allowScene(call);
             else call.sceneTimer = g.setTimeout(() => allowScene(call), SCENE_WAIT_MS);
           }
           voiceBeforeCall = false;
-          awaitingWindow = false;
           rec.state = 'call';
           root.dataset.frameState = 'call';
           call.mic = { entry: null, done: false, pressedAt: null, startedAt: now() };
@@ -904,7 +865,6 @@ const Lifecycle = (() => {
           if (listen) listen.stop();
           listen = null;
           holdEnd();
-          reviveCamera();
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -1016,11 +976,6 @@ const Lifecycle = (() => {
             stalled = !!on;
             setFault();
           },
-          reopen: cfg.camera ? undefined : () => Presence.openCamera(),
-          onCamera: (c) => {
-            camera = c;
-          },
-          onRevive: (r) => push(rec.revives, Object.assign({ at: Date.now() }, r)),
         });
         rec.presence = 'on';
         presenceRetryAt = null;

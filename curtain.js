@@ -1,7 +1,6 @@
 const Curtain = (() => {
   'use strict';
   const ID = 'ipad-frame-curtain';
-  const TAP_MOVE = 0.05;
   const STYLE = [
     ['position', 'fixed'],
     ['left', '0'],
@@ -17,49 +16,14 @@ const Curtain = (() => {
     ['touch-action', 'none'],
   ];
 
-  function isTap(down, up, width) {
-    if (!down || !up || !(typeof width === 'number' && width > 0)) return false;
-    const d = Math.hypot(up.x - down.x, up.y - down.y);
-    return isFinite(d) && d <= width * TAP_MOVE;
-  }
-
-  function create(doc, opts) {
-    const onTap = opts && typeof opts.onTap === 'function' ? opts.onTap : null;
+  function create(doc) {
     let el = null;
-    let down = null;
-    const width = () => {
-      const w = el && el.clientWidth;
-      if (typeof w === 'number' && w > 0) return w;
-      const v = doc.defaultView;
-      return v && typeof v.innerWidth === 'number' ? v.innerWidth : 0;
-    };
-    const listen = (node) => {
-      if (!onTap || typeof node.addEventListener !== 'function') return;
-      node.addEventListener('pointerdown', (e) => {
-        if (!e.isTrusted || e.isPrimary === false) return;
-        down = { id: e.pointerId, x: e.clientX, y: e.clientY };
-      });
-      node.addEventListener('pointerup', (e) => {
-        const d = down;
-        if (!d || !e.isTrusted || e.pointerId !== d.id) return;
-        down = null;
-        if (isTap(d, { x: e.clientX, y: e.clientY }, width())) onTap();
-      });
-      node.addEventListener('pointermove', (e) => {
-        const d = down;
-        if (d && e.isTrusted && e.pointerId === d.id && !isTap(d, { x: e.clientX, y: e.clientY }, width())) down = null;
-      });
-      node.addEventListener('pointercancel', (e) => {
-        if (down && e.pointerId === down.id) down = null;
-      });
-    };
     const node = () => {
       if (!el) {
         el = doc.createElement('div');
         el.id = ID;
         el.setAttribute('aria-hidden', 'true');
         for (const [k, v] of STYLE) el.style.setProperty(k, v, 'important');
-        listen(el);
       }
       if (!el.isConnected) doc.documentElement.appendChild(el);
       return el;
@@ -69,7 +33,6 @@ const Curtain = (() => {
         node().style.setProperty('display', 'block', 'important');
       },
       hide() {
-        down = null;
         if (el) el.style.setProperty('display', 'none', 'important');
       },
       get shown() {
@@ -78,5 +41,5 @@ const Curtain = (() => {
     };
   }
 
-  return { ID, TAP_MOVE, isTap, create };
+  return { ID, create };
 })();

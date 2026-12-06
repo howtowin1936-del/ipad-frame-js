@@ -1,7 +1,6 @@
 const Curtain = (() => {
   'use strict';
   const ID = 'ipad-frame-curtain';
-  const TAP_MOVE = 0.05;
   const STYLE = [
     ['position', 'fixed'],
     ['left', '0'],
@@ -17,49 +16,14 @@ const Curtain = (() => {
     ['touch-action', 'none'],
   ];
 
-  function isTap(down, up, width) {
-    if (!down || !up || !(typeof width === 'number' && width > 0)) return false;
-    const d = Math.hypot(up.x - down.x, up.y - down.y);
-    return isFinite(d) && d <= width * TAP_MOVE;
-  }
-
-  function create(doc, opts) {
-    const onTap = opts && typeof opts.onTap === 'function' ? opts.onTap : null;
+  function create(doc) {
     let el = null;
-    let down = null;
-    const width = () => {
-      const w = el && el.clientWidth;
-      if (typeof w === 'number' && w > 0) return w;
-      const v = doc.defaultView;
-      return v && typeof v.innerWidth === 'number' ? v.innerWidth : 0;
-    };
-    const listen = (node) => {
-      if (!onTap || typeof node.addEventListener !== 'function') return;
-      node.addEventListener('pointerdown', (e) => {
-        if (!e.isTrusted || e.isPrimary === false) return;
-        down = { id: e.pointerId, x: e.clientX, y: e.clientY };
-      });
-      node.addEventListener('pointerup', (e) => {
-        const d = down;
-        if (!d || !e.isTrusted || e.pointerId !== d.id) return;
-        down = null;
-        if (isTap(d, { x: e.clientX, y: e.clientY }, width())) onTap();
-      });
-      node.addEventListener('pointermove', (e) => {
-        const d = down;
-        if (d && e.isTrusted && e.pointerId === d.id && !isTap(d, { x: e.clientX, y: e.clientY }, width())) down = null;
-      });
-      node.addEventListener('pointercancel', (e) => {
-        if (down && e.pointerId === down.id) down = null;
-      });
-    };
     const node = () => {
       if (!el) {
         el = doc.createElement('div');
         el.id = ID;
         el.setAttribute('aria-hidden', 'true');
         for (const [k, v] of STYLE) el.style.setProperty(k, v, 'important');
-        listen(el);
       }
       if (!el.isConnected) doc.documentElement.appendChild(el);
       return el;
@@ -69,7 +33,6 @@ const Curtain = (() => {
         node().style.setProperty('display', 'block', 'important');
       },
       hide() {
-        down = null;
         if (el) el.style.setProperty('display', 'none', 'important');
       },
       get shown() {
@@ -78,7 +41,7 @@ const Curtain = (() => {
     };
   }
 
-  return { ID, TAP_MOVE, isTap, create };
+  return { ID, create };
 })();
 const Call = (() => {
   'use strict';
@@ -143,15 +106,14 @@ const Presence = (() => {
 
   const DEFAULTS = Object.freeze({
     nearWidth: 0.15,
-    frontal: 0.45,
+    frontal: 0.35,
     minScore: 0.5,
-    holdMs: 500,
+    holdMs: 2000,
     hitRatio: 0.75,
     graceMs: 1250,
     maxGapMs: 1500,
     moveMax: 0.2,
     absentMs: 60000,
-    awayMs: 3000,
     stallMs: 10000,
   });
 
@@ -186,15 +148,12 @@ const Presence = (() => {
     let inCall = false;
     let tracks = [];
     let lastObs = null;
-    let lowerDue = false;
     let lastFace = null;
-    let awayFrom = null;
     let lastSeen = null;
 
     function observe(t, faces, frameW) {
       if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
-      const gap = lastObs !== null && t - lastObs > o.maxGapMs;
-      if (gap) tracks = [];
+      if (lastObs !== null && t - lastObs > o.maxGapMs) tracks = [];
       lastObs = t;
       const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
       const any = js.some((j) => j.seen);
@@ -208,24 +167,12 @@ const Presence = (() => {
         if (cands.length) boot.count('nearFrontalHits');
       }
 
-      if (lowerDue) {
+      if (state === 'lit') {
         if (any) lastFace = t;
         if (!inCall && t - lastFace >= o.absentMs) {
           state = 'waiting';
-          lowerDue = false;
-          awayFrom = null;
           tracks = [];
           return 'lower';
-        }
-      }
-      if (state === 'lit') {
-        if (awayFrom !== null && !inCall) {
-          if (cands.length || !Array.isArray(faces) || gap) awayFrom = t;
-          else if (t - awayFrom >= o.awayMs) {
-            state = 'waiting';
-            awayFrom = null;
-            tracks = [];
-          }
         }
         return null;
       }
@@ -267,9 +214,7 @@ const Presence = (() => {
       );
       if (ready) {
         state = 'lit';
-        lowerDue = true;
         lastFace = t;
-        awayFrom = null;
         tracks = [];
         return 'lift';
       }
@@ -277,16 +222,8 @@ const Presence = (() => {
     }
 
     function setInCall(v, t) {
-      const was = inCall;
       inCall = !!v;
-      if (!inCall && lowerDue && typeof t === 'number') lastFace = t;
-      const at = typeof t === 'number' && isFinite(t) ? t : null;
-      if (!inCall && state === 'lit') awayFrom = at;
-      else if (!inCall && was && state === 'waiting' && at !== null) {
-        state = 'lit';
-        tracks = [];
-        awayFrom = at;
-      }
+      if (!inCall && state === 'lit' && typeof t === 'number') lastFace = t;
     }
 
     return {
@@ -579,20 +516,15 @@ const Presence = (() => {
     };
   }
 
-  const REVIVE_GAP_MS = 10000;
-  const REVIVE_MAX_GAP_MS = 120000;
-  const REVIVE_TELL = 3;
-  const REVIVE_WAIT_MS = 5000;
-
   function makeTick(p) {
-    const { machine, det, canvas, boot } = p;
+    const { machine, cam, det, canvas, boot } = p;
     const now = p.now || (() => performance.now());
     const stallMs = machine.options.stallMs;
     const g = canvas.getContext('2d');
-    let cam = null;
-    let v = null;
-    let track = null;
-    let rvfc = false;
+    const v = cam.video;
+    const tracks = cam.stream && typeof cam.stream.getVideoTracks === 'function' ? cam.stream.getVideoTracks() : [];
+    const track = tracks[0] || null;
+    const rvfc = typeof v.requestVideoFrameCallback === 'function';
     let frames = 0;
     let seen = 0;
     let handle = null;
@@ -600,121 +532,16 @@ const Presence = (() => {
     let lastTime = null;
     let staleSince = null;
     let told = false;
-    let fixing = null;
-    let fails = 0;
-    let nextTry = 0;
-    let fixTold = false;
-    let okFix = null;
-    function attach(c) {
-      if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
-      handle = null;
-      cam = c;
-      v = c.video;
-      const tracks = c.stream && typeof c.stream.getVideoTracks === 'function' ? c.stream.getVideoTracks() : [];
-      track = tracks[0] || null;
-      rvfc = typeof v.requestVideoFrameCallback === 'function';
-      seen = frames;
-      lastTime = null;
-      if (rvfc) {
-        const mine = v;
-        const onFrame = () => {
-          if (mine !== v) return;
-          frames++;
-          if (!stopped) handle = mine.requestVideoFrameCallback(onFrame);
-        };
-        handle = mine.requestVideoFrameCallback(onFrame);
-      }
+    if (rvfc) {
+      const onFrame = () => {
+        frames++;
+        if (!stopped) handle = v.requestVideoFrameCallback(onFrame);
+      };
+      handle = v.requestVideoFrameCallback(onFrame);
     }
-    attach(p.cam);
     const fail = (e) => {
       if (p.onError) p.onError(e);
     };
-    const msgOf = (e) => (e && e.message ? e.message : String(e));
-    const noteFix = (f, ok, e) => {
-      if (!p.onRevive) return;
-      try {
-        p.onRevive(ok ? { why: f.why, did: f.did, ok } : { why: f.why, did: f.did, ok, error: msgOf(e) });
-      } catch (x) {
-        fail(x);
-      }
-    };
-    const fixOk = (f) => {
-      fixing = null;
-      okFix = { at: now(), f };
-      noteFix(f, true);
-    };
-    const fixFailed = (f, e) => {
-      fixing = null;
-      countFail(f, e);
-    };
-    const countFail = (f, e) => {
-      fails++;
-      nextTry = now() + Math.min(REVIVE_GAP_MS * 2 ** (fails - 1), REVIVE_MAX_GAP_MS);
-      noteFix(f, false, e);
-      if (fails >= REVIVE_TELL && !fixTold) {
-        fixTold = true;
-        fail(new Error('カメラを動かし直せない（' + f.did + '・' + fails + ' 回続けて・' + msgOf(e) + '）'));
-      }
-    };
-    const stuck = () => (track && track.readyState === 'ended' ? 'track ended' : v.paused === true ? 'video paused' : '');
-    const expire = (t) => {
-      if (!fixing || t - fixing.at < REVIVE_WAIT_MS) return false;
-      const f = fixing;
-      fixFailed(f, new Error(f.done ? f.did + ' の後 ' + REVIVE_WAIT_MS + ' ms 新しいコマが来ない' : f.did + ' が ' + REVIVE_WAIT_MS + ' ms で終わらない'));
-      return true;
-    };
-    function revive(why) {
-      if (stopped) return 'stopped';
-      const t = now();
-      if (fixing && !expire(t)) return 'busy';
-      const ended = !!track && track.readyState === 'ended';
-      if (!ended && v.paused !== true) return 'ok';
-      if (ended && machine.inCall) return 'call';
-      if (okFix) {
-        const since = staleSince !== null ? staleSince : t;
-        if (since - okFix.at < REVIVE_GAP_MS) {
-          countFail(okFix.f, new Error('動かし直した後 ' + Math.round((since - okFix.at) / 1000) + ' 秒でまた止まった'));
-        }
-        okFix = null;
-      }
-      if (t < nextTry) return 'later';
-      const f = { at: t, did: ended ? 'reopen' : 'play', why };
-      fixing = f;
-      let work;
-      try {
-        if (ended) {
-          if (!p.reopen) throw new Error('取り直す口が無い');
-          work = Promise.resolve(p.reopen()).then((c) => {
-            if (fixing !== f || stopped) {
-              if (c && c.stop) c.stop();
-              return;
-            }
-            const old = cam;
-            attach(c);
-            try {
-              if (old && old.stop) old.stop();
-            } catch (e) {
-              fail(e);
-            }
-            if (p.onCamera) p.onCamera(c);
-          });
-        } else work = Promise.resolve(v.play());
-      } catch (e) {
-        work = Promise.reject(e);
-      }
-      work.then(
-        () => {
-          if (fixing !== f) return;
-          const still = stuck();
-          if (still) fixFailed(f, new Error(f.did + ' の後も ' + still));
-          else f.done = true;
-        },
-        (e) => {
-          if (fixing === f) fixFailed(f, e);
-        },
-      );
-      return f.did;
-    }
     const stall = (on) => {
       if (!p.onStall) return;
       try {
@@ -729,14 +556,13 @@ const Presence = (() => {
       else if (typeof v.currentTime === 'number') f = v.currentTime !== lastTime;
       seen = frames;
       lastTime = v.currentTime;
-      if (v.paused === true) return false;
       if (track && (track.readyState !== 'live' || track.muted)) return false;
       return f;
     };
     function tick() {
       if (stopped) return;
       const t = now();
-      let faces = null;
+      let faces = [];
       let w = canvas.width || 320;
       const vw = v.videoWidth || v.width;
       const vh = v.videoHeight || v.height;
@@ -746,13 +572,6 @@ const Presence = (() => {
         if (told) {
           told = false;
           stall(false);
-        }
-        if (fixing) fixOk(fixing);
-        else if (!okFix || t - okFix.at >= REVIVE_GAP_MS) {
-          okFix = null;
-          fails = 0;
-          nextTry = 0;
-          fixTold = false;
         }
         try {
           const k = 320 / Math.max(vw, vh);
@@ -766,16 +585,13 @@ const Presence = (() => {
           fail(e);
         }
       } else {
-        expire(t);
         if (staleSince === null) staleSince = t;
         if (!told && t - staleSince >= stallMs) {
           told = true;
-          const why = [track ? 'track ' + track.readyState + (track.muted ? '・muted' : '') : '', v.paused === true ? 'video paused' : '']
-            .filter(Boolean).join('・');
-          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + (why ? '（' + why + '）' : '')));
+          const why = track ? '（track ' + track.readyState + (track.muted ? '・muted' : '') + '）' : '';
+          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + why));
           stall(true);
         }
-        if (t - staleSince >= stallMs) revive('stall');
       }
       let ev = null;
       try {
@@ -794,14 +610,9 @@ const Presence = (() => {
     }
     return {
       tick,
-      revive,
       stop() {
         stopped = true;
-        fixing = null;
         if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
-      },
-      get cam() {
-        return cam;
       },
     };
   }
@@ -833,17 +644,15 @@ const Presence = (() => {
     const canvas = document.createElement('canvas');
     const step = makeTick({
       machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onError: o.onError, onStall: o.onStall,
-      reopen: o.reopen || (o.camera ? undefined : () => openCamera()), onCamera: o.onCamera, onRevive: o.onRevive,
     });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
       setInCall: (v) => machine.setInCall(v, performance.now()),
-      revive: (why) => step.revive(why),
       stop() {
         clearInterval(timer);
         step.stop();
-        step.cam.stop();
+        cam.stop();
         if (own && det.close) det.close();
       },
     };
@@ -2213,7 +2022,7 @@ const Lifecycle = (() => {
     let stuck = false;
 
     function curtainActs(acts) {
-      const want = state === 'wait' && logged && pressedAt === null;
+      const want = state === 'wait' && (logged || pressedAt !== null);
       if (want !== curtain) {
         curtain = want;
         acts.push(want ? 'curtain:show' : 'curtain:hide');
@@ -2317,15 +2126,6 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
-    function tap(t) {
-      const acts = [];
-      if (typeof t === 'number' && isFinite(t) && state === 'wait' && logged && pressedAt === null && curtain === true) {
-        pressedAt = t;
-        acts.push('press:tap');
-      }
-      return curtainActs(acts);
-    }
-
     function pressed() {
       openPending = false;
       if (pendingKey !== null) remember(pendingKey);
@@ -2353,7 +2153,6 @@ const Lifecycle = (() => {
       seen,
       lift,
       lower,
-      tap,
       pressed,
       pressFailed,
       reopen,
@@ -2362,9 +2161,6 @@ const Lifecycle = (() => {
       },
       get pressing() {
         return pressedAt !== null;
-      },
-      get curtain() {
-        return curtain;
       },
       get openPending() {
         return openPending;
@@ -2515,7 +2311,6 @@ const Lifecycle = (() => {
       presence: 'off',
       presenceTries: 0,
       presenceFiles: null,
-      revives: [],
       hold: 'off:wait',
       presses: [],
       shots: [],
@@ -2573,15 +2368,7 @@ const Lifecycle = (() => {
     if (rec.kind !== 'muse') return rec;
 
     const root = doc.documentElement;
-    const curtain = Curtain.create(doc, {
-      onTap: () => {
-        try {
-          apply(machine.tap(now()));
-        } catch (e) {
-          err('tap', e);
-        }
-      },
-    });
+    const curtain = Curtain.create(doc);
     const wall0 = Date.now();
     const opened = sessionOpened(g, wall0);
     const locked = cfg.locked === true;
@@ -2610,7 +2397,6 @@ const Lifecycle = (() => {
     let activeCall = null;
     let openPressWaiting = false;
     let voiceBeforeCall = false;
-    let awaitingWindow = false;
     let presenceStarted = false;
     let presenceTimer;
     let presenceRetryAt = null;
@@ -2662,15 +2448,6 @@ const Lifecycle = (() => {
         },
         (e) => err('hold', e),
       );
-    }
-
-    function reviveCamera() {
-      if (!presence || typeof presence.revive !== 'function') return;
-      try {
-        presence.revive('wait');
-      } catch (e) {
-        err('presence', e);
-      }
     }
 
     function allowScene(call) {
@@ -2947,15 +2724,14 @@ const Lifecycle = (() => {
           curtain.show();
           markBoot('curtainDownMs');
         } else if (a === 'curtain:hide') {
-          if (machine.curtain === true) return null;
           const wasShown = curtain.shown;
           curtain.hide();
-          if (wasShown) markBoot('curtainUpMs');
-          if (wasShown && !machine.pressing) {
+          if (wasShown) {
+            markBoot('curtainUpMs');
             openPressWaiting = false;
             allowScene(activeCall);
           }
-        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap') {
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time') {
           lock.hold(true);
           voiceBeforeCall = false;
           const started = now();
@@ -2964,14 +2740,11 @@ const Lifecycle = (() => {
           if (r !== 'ok') return machine.pressFailed(now());
           markBoot('pressedMs', started);
           openPressWaiting = a === 'press:open';
-          awaitingWindow = true;
           machine.pressed();
         } else if (a === 'press:late') {
           openPressWaiting = false;
           voiceBeforeCall = false;
-          awaitingWindow = false;
           push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
-          reviveCamera();
         } else if (a.startsWith('skip:')) {
           push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
         } else if (a === 'call:start') {
@@ -2980,14 +2753,11 @@ const Lifecycle = (() => {
             holdReady: false, sceneAllowed: false, sceneTimer: undefined,
           };
           activeCall = call;
-          markBoot('callStartMs');
-          if (awaitingWindow) openPressWaiting = false;
           if (presend) {
-            if (voiceBeforeCall || awaitingWindow) allowScene(call);
+            if (voiceBeforeCall) allowScene(call);
             else call.sceneTimer = g.setTimeout(() => allowScene(call), SCENE_WAIT_MS);
           }
           voiceBeforeCall = false;
-          awaitingWindow = false;
           rec.state = 'call';
           root.dataset.frameState = 'call';
           call.mic = { entry: null, done: false, pressedAt: null, startedAt: now() };
@@ -3011,7 +2781,6 @@ const Lifecycle = (() => {
           if (listen) listen.stop();
           listen = null;
           holdEnd();
-          reviveCamera();
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -3123,11 +2892,6 @@ const Lifecycle = (() => {
             stalled = !!on;
             setFault();
           },
-          reopen: cfg.camera ? undefined : () => Presence.openCamera(),
-          onCamera: (c) => {
-            camera = c;
-          },
-          onRevive: (r) => push(rec.revives, Object.assign({ at: Date.now() }, r)),
         });
         rec.presence = 'on';
         presenceRetryAt = null;

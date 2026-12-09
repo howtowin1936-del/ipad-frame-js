@@ -413,15 +413,20 @@ const Presence = (() => {
     };
   }
 
+  const REVIVE_GAP_MS = 10000;
+  const REVIVE_MAX_GAP_MS = 120000;
+  const REVIVE_TELL = 3;
+  const REVIVE_WAIT_MS = 5000;
+
   function makeTick(p) {
-    const { machine, cam, det, canvas, boot } = p;
+    const { machine, det, canvas, boot } = p;
     const now = p.now || (() => performance.now());
     const stallMs = machine.options.stallMs;
     const g = canvas.getContext('2d');
-    const v = cam.video;
-    const tracks = cam.stream && typeof cam.stream.getVideoTracks === 'function' ? cam.stream.getVideoTracks() : [];
-    const track = tracks[0] || null;
-    const rvfc = typeof v.requestVideoFrameCallback === 'function';
+    let cam = null;
+    let v = null;
+    let track = null;
+    let rvfc = false;
     let frames = 0;
     let seen = 0;
     let handle = null;
@@ -429,16 +434,121 @@ const Presence = (() => {
     let lastTime = null;
     let staleSince = null;
     let told = false;
-    if (rvfc) {
-      const onFrame = () => {
-        frames++;
-        if (!stopped) handle = v.requestVideoFrameCallback(onFrame);
-      };
-      handle = v.requestVideoFrameCallback(onFrame);
+    let fixing = null;
+    let fails = 0;
+    let nextTry = 0;
+    let fixTold = false;
+    let okFix = null;
+    function attach(c) {
+      if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
+      handle = null;
+      cam = c;
+      v = c.video;
+      const tracks = c.stream && typeof c.stream.getVideoTracks === 'function' ? c.stream.getVideoTracks() : [];
+      track = tracks[0] || null;
+      rvfc = typeof v.requestVideoFrameCallback === 'function';
+      seen = frames;
+      lastTime = null;
+      if (rvfc) {
+        const mine = v;
+        const onFrame = () => {
+          if (mine !== v) return;
+          frames++;
+          if (!stopped) handle = mine.requestVideoFrameCallback(onFrame);
+        };
+        handle = mine.requestVideoFrameCallback(onFrame);
+      }
     }
+    attach(p.cam);
     const fail = (e) => {
       if (p.onError) p.onError(e);
     };
+    const msgOf = (e) => (e && e.message ? e.message : String(e));
+    const noteFix = (f, ok, e) => {
+      if (!p.onRevive) return;
+      try {
+        p.onRevive(ok ? { why: f.why, did: f.did, ok } : { why: f.why, did: f.did, ok, error: msgOf(e) });
+      } catch (x) {
+        fail(x);
+      }
+    };
+    const fixOk = (f) => {
+      fixing = null;
+      okFix = { at: now(), f };
+      noteFix(f, true);
+    };
+    const fixFailed = (f, e) => {
+      fixing = null;
+      countFail(f, e);
+    };
+    const countFail = (f, e) => {
+      fails++;
+      nextTry = now() + Math.min(REVIVE_GAP_MS * 2 ** (fails - 1), REVIVE_MAX_GAP_MS);
+      noteFix(f, false, e);
+      if (fails >= REVIVE_TELL && !fixTold) {
+        fixTold = true;
+        fail(new Error('カメラを動かし直せない（' + f.did + '・' + fails + ' 回続けて・' + msgOf(e) + '）'));
+      }
+    };
+    const stuck = () => (track && track.readyState === 'ended' ? 'track ended' : v.paused === true ? 'video paused' : '');
+    const expire = (t) => {
+      if (!fixing || t - fixing.at < REVIVE_WAIT_MS) return false;
+      const f = fixing;
+      fixFailed(f, new Error(f.done ? f.did + ' の後 ' + REVIVE_WAIT_MS + ' ms 新しいコマが来ない' : f.did + ' が ' + REVIVE_WAIT_MS + ' ms で終わらない'));
+      return true;
+    };
+    function revive(why) {
+      if (stopped) return 'stopped';
+      const t = now();
+      if (fixing && !expire(t)) return 'busy';
+      const ended = !!track && track.readyState === 'ended';
+      if (!ended && v.paused !== true) return 'ok';
+      if (ended && machine.inCall) return 'call';
+      if (okFix) {
+        const since = staleSince !== null ? staleSince : t;
+        if (since - okFix.at < REVIVE_GAP_MS) {
+          countFail(okFix.f, new Error('動かし直した後 ' + Math.round((since - okFix.at) / 1000) + ' 秒でまた止まった'));
+        }
+        okFix = null;
+      }
+      if (why !== 'wait' && t < nextTry) return 'later';
+      const f = { at: t, did: ended ? 'reopen' : 'play', why };
+      fixing = f;
+      let work;
+      try {
+        if (ended) {
+          if (!p.reopen) throw new Error('取り直す口が無い');
+          work = Promise.resolve(p.reopen()).then((c) => {
+            if (fixing !== f || stopped) {
+              if (c && c.stop) c.stop();
+              return;
+            }
+            const old = cam;
+            attach(c);
+            try {
+              if (old && old.stop) old.stop();
+            } catch (e) {
+              fail(e);
+            }
+            if (p.onCamera) p.onCamera(c);
+          });
+        } else work = Promise.resolve(v.play());
+      } catch (e) {
+        work = Promise.reject(e);
+      }
+      work.then(
+        () => {
+          if (fixing !== f) return;
+          const still = stuck();
+          if (still) fixFailed(f, new Error(f.did + ' の後も ' + still));
+          else f.done = true;
+        },
+        (e) => {
+          if (fixing === f) fixFailed(f, e);
+        },
+      );
+      return f.did;
+    }
     const stall = (on) => {
       if (!p.onStall) return;
       try {
@@ -453,6 +563,7 @@ const Presence = (() => {
       else if (typeof v.currentTime === 'number') f = v.currentTime !== lastTime;
       seen = frames;
       lastTime = v.currentTime;
+      if (v.paused === true) return false;
       if (track && (track.readyState !== 'live' || track.muted)) return false;
       return f;
     };
@@ -470,6 +581,13 @@ const Presence = (() => {
           told = false;
           stall(false);
         }
+        if (fixing) fixOk(fixing);
+        else if (!okFix || t - okFix.at >= REVIVE_GAP_MS) {
+          okFix = null;
+          fails = 0;
+          nextTry = 0;
+          fixTold = false;
+        }
         try {
           const k = 320 / Math.max(vw, vh);
           canvas.width = Math.round(vw * k);
@@ -482,13 +600,16 @@ const Presence = (() => {
           fail(e);
         }
       } else {
+        expire(t);
         if (staleSince === null) staleSince = t;
         if (!told && t - staleSince >= stallMs) {
           told = true;
-          const why = track ? '（track ' + track.readyState + (track.muted ? '・muted' : '') + '）' : '';
-          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + why));
+          const why = [track ? 'track ' + track.readyState + (track.muted ? '・muted' : '') : '', v.paused === true ? 'video paused' : '']
+            .filter(Boolean).join('・');
+          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + (why ? '（' + why + '）' : '')));
           stall(true);
         }
+        if (t - staleSince >= stallMs) revive('stall');
       }
       let ev = null;
       try {
@@ -507,9 +628,14 @@ const Presence = (() => {
     }
     return {
       tick,
+      revive,
       stop() {
         stopped = true;
+        fixing = null;
         if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
+      },
+      get cam() {
+        return cam;
       },
     };
   }
@@ -541,15 +667,17 @@ const Presence = (() => {
     const canvas = document.createElement('canvas');
     const step = makeTick({
       machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onError: o.onError, onStall: o.onStall,
+      reopen: o.reopen || (o.camera ? undefined : () => openCamera()), onCamera: o.onCamera, onRevive: o.onRevive,
     });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
       setInCall: (v) => machine.setInCall(v, performance.now()),
+      revive: (why) => step.revive(why),
       stop() {
         clearInterval(timer);
         step.stop();
-        cam.stop();
+        step.cam.stop();
         if (own && det.close) det.close();
       },
     };

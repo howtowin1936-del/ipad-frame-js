@@ -26,9 +26,81 @@ const Photo = (() => {
     constraintMs: 3000,
     encodeMs: 5000,
     dropMs: 3000,
+    playWaitMs: 1500,
+    frameRefreshMs: 600,
     text: null,
     textWaitMs: 300,
   });
+
+  const GRAB_ERROR_CODES = Object.freeze(['no-frame', 'video-paused', 'track-ended', 'track-muted', 'video-frozen']);
+  const makeErr = (code, text) => {
+    const e = new Error(text);
+    e.code = code;
+    return e;
+  };
+  const checkTrack = (track) => {
+    if (!track) return;
+    if (track.readyState !== 'live') throw makeErr('track-ended', 'カメラの track が終了している（' + track.readyState + '）');
+    if (track.muted === true) throw makeErr('track-muted', 'カメラの track が muted');
+  };
+  function waitNextFrame(src, ms) {
+    if (!(ms > 0)) return Promise.resolve();
+    if (src && typeof src.requestVideoFrameCallback === 'function') {
+      return new Promise((res) => {
+        let done = false;
+        let handle = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(id);
+          res();
+        };
+        const id = setTimeout(() => {
+          if (handle !== null && typeof src.cancelVideoFrameCallback === 'function') {
+            try { src.cancelVideoFrameCallback(handle); } catch (_) {}
+          }
+          finish();
+        }, ms);
+        try {
+          handle = src.requestVideoFrameCallback(finish);
+        } catch (_) {
+          finish();
+        }
+      });
+    }
+    return sleep(Math.min(ms, 50));
+  }
+  async function ensurePlaying(src, playWaitMs, refreshMs) {
+    if (!src || typeof src.paused !== 'boolean' || !src.paused) return false;
+    if (typeof src.play !== 'function') throw makeErr('video-paused', 'カメラの video が一時停止している（play 不可）');
+    try {
+      await within(Promise.resolve(src.play()), playWaitMs, 'video.play');
+    } catch (e) {
+      throw makeErr('video-paused', 'カメラの video を再開できない（' + msg(e) + '）');
+    }
+    if (src.paused === true) throw makeErr('video-paused', 'play 後もカメラの video が一時停止のまま');
+    await waitNextFrame(src, refreshMs);
+    if (src.paused === true) throw makeErr('video-paused', '再開後にカメラの video が再び一時停止した');
+    return true;
+  }
+  function frameHash(ctx, w, h) {
+    if (!ctx || typeof ctx.getImageData !== 'function') return null;
+    let data;
+    try {
+      data = ctx.getImageData(0, 0, w, h).data;
+    } catch (_) {
+      return null;
+    }
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    const u32 = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2);
+    for (let i = 0; i < u32.length; i++) {
+      const v = u32[i];
+      if ((i & 1) === 0) h1 = Math.imul(h1 ^ v, 0x01000193);
+      else h2 = Math.imul(h2 ^ v, 0x01000193);
+    }
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+  }
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -144,6 +216,11 @@ const Photo = (() => {
     const tracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
     const track = tracks[0] || null;
     const out = { raised: false, restored: null };
+    checkTrack(track);
+    if (typeof src.paused === 'boolean' && src.paused === true) {
+      await ensurePlaying(src, o.playWaitMs, o.frameRefreshMs);
+      out.resumed = true;
+    }
     let before = null;
     let late = false;
     if (o.raise && track && track.readyState === 'live' && typeof track.applyConstraints === 'function') {
@@ -164,26 +241,50 @@ const Photo = (() => {
     }
     const canvas = document.createElement('canvas');
     try {
-      const [w, h] = sizeOf(src);
-      const f = fit(w, h, o);
-      if (!f || (typeof src.readyState === 'number' && src.readyState < 2)) {
-        const e = new Error('コマが無い（' + w + '×' + h + '）');
-        e.code = 'no-frame';
-        throw e;
+      const captureOnce = async () => {
+        checkTrack(track);
+        if (typeof src.paused === 'boolean' && src.paused === true) {
+          await ensurePlaying(src, o.playWaitMs, o.frameRefreshMs);
+          out.resumed = true;
+        }
+        const [w, h] = sizeOf(src);
+        const f = fit(w, h, o);
+        if (!f || (typeof src.readyState === 'number' && src.readyState < 2)) {
+          throw makeErr('no-frame', 'コマが無い（' + w + '×' + h + '）');
+        }
+        canvas.width = f.width;
+        canvas.height = f.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(src, 0, 0, f.width, f.height);
+        if (o.sample) out.frame = o.sample(canvas);
+        const hash = frameHash(ctx, f.width, f.height);
+        const enc = (q) => within(new Promise((res, rej) =>
+          canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', q)), o.encodeMs, 'toBlob');
+        let q = o.quality;
+        let blob = await enc(q);
+        while (o.maxBytes > 0 && blob.size > o.maxBytes && q - 0.1 >= o.minQuality - 1e-9) {
+          q = Math.round((q - 0.1) * 10) / 10;
+          blob = await enc(q);
+        }
+        const frameSig = hash !== null ? { bytes: blob.size, hash } : null;
+        return { blob, width: f.width, height: f.height, quality: q, frameSig };
+      };
+      let shot = await captureOnce();
+      const prev = o.lastFrameSig;
+      if (prev && shot.frameSig && shot.frameSig.bytes === prev.bytes && shot.frameSig.hash === prev.hash && typeof src.play === 'function') {
+        try {
+          await within(Promise.resolve(src.play()), o.playWaitMs, 'video.play');
+        } catch (_) {
+        }
+        await waitNextFrame(src, o.frameRefreshMs);
+        shot = await captureOnce();
+        if (shot.frameSig && shot.frameSig.bytes === prev.bytes && shot.frameSig.hash === prev.hash) {
+          if (o.rejectFrozen !== false) throw makeErr('video-frozen', '直前送信と完全に同じ静止フレームが連続している');
+        } else {
+          out.refreshed = true;
+        }
       }
-      canvas.width = f.width;
-      canvas.height = f.height;
-      canvas.getContext('2d').drawImage(src, 0, 0, f.width, f.height);
-      if (o.sample) out.frame = o.sample(canvas);
-      const enc = (q) => within(new Promise((res, rej) =>
-        canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', q)), o.encodeMs, 'toBlob');
-      let q = o.quality;
-      let blob = await enc(q);
-      while (o.maxBytes > 0 && blob.size > o.maxBytes && q - 0.1 >= o.minQuality - 1e-9) {
-        q = Math.round((q - 0.1) * 10) / 10;
-        blob = await enc(q);
-      }
-      return Object.assign(out, { blob, width: f.width, height: f.height, quality: q });
+      return Object.assign(out, shot);
     } finally {
       canvas.width = 0;
       canvas.height = 0;
@@ -222,9 +323,26 @@ const Photo = (() => {
           st.why = 'no-raise';
           return false;
         }
-        if (!src || !track || track.readyState !== 'live' || typeof track.applyConstraints !== 'function') {
-          st.why = 'no-track';
+        if (!src || !track || track.readyState !== 'live' || track.muted || typeof track.applyConstraints !== 'function') {
+          st.why = track && track.muted ? 'track-muted' : 'no-track';
           return false;
+        }
+        if (typeof src.paused === 'boolean' && src.paused === true) {
+          try {
+            await ensurePlaying(src, o.playWaitMs, o.frameRefreshMs);
+          } catch (e) {
+            st.error = msg(e);
+            st.why = 'video-paused';
+            return false;
+          }
+          if (st.released) {
+            st.why = 'released';
+            return false;
+          }
+          if (track.readyState !== 'live' || track.muted) {
+            st.why = track.muted ? 'track-muted' : 'no-track';
+            return false;
+          }
         }
         const out = { light0: light(src) };
         st.before = typeof track.getConstraints === 'function' ? track.getConstraints() : {};
@@ -525,7 +643,8 @@ const Photo = (() => {
       try {
         g = await grab(o.camera, o);
       } catch (e) {
-        return { ok: false, why: e && e.code === 'no-frame' ? 'no-frame' : 'grab', error: msg(e), tries: 0, clicks: 0 };
+        const code = e && typeof e.code === 'string' && GRAB_ERROR_CODES.includes(e.code) ? e.code : 'grab';
+        return { ok: false, why: code, error: msg(e), tries: 0, clicks: 0 };
       }
       const info = { width: g.width, height: g.height, bytes: g.blob.size, raised: g.raised, restored: g.restored };
       if (g.raiseError) info.raiseError = g.raiseError;
@@ -537,5 +656,5 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, DROP, fit, frameSampler, grab, hold, send, shoot };
+  return { DEFAULTS, GRAB_ERROR_CODES, LOG, SEND, DROP, fit, frameSampler, grab, hold, send, shoot };
 })();

@@ -553,15 +553,20 @@ const Presence = (() => {
     };
   }
 
+  const REVIVE_GAP_MS = 10000;
+  const REVIVE_MAX_GAP_MS = 120000;
+  const REVIVE_TELL = 3;
+  const REVIVE_WAIT_MS = 5000;
+
   function makeTick(p) {
-    const { machine, cam, det, canvas, boot } = p;
+    const { machine, det, canvas, boot } = p;
     const now = p.now || (() => performance.now());
     const stallMs = machine.options.stallMs;
     const g = canvas.getContext('2d');
-    const v = cam.video;
-    const tracks = cam.stream && typeof cam.stream.getVideoTracks === 'function' ? cam.stream.getVideoTracks() : [];
-    const track = tracks[0] || null;
-    const rvfc = typeof v.requestVideoFrameCallback === 'function';
+    let cam = null;
+    let v = null;
+    let track = null;
+    let rvfc = false;
     let frames = 0;
     let seen = 0;
     let handle = null;
@@ -569,16 +574,121 @@ const Presence = (() => {
     let lastTime = null;
     let staleSince = null;
     let told = false;
-    if (rvfc) {
-      const onFrame = () => {
-        frames++;
-        if (!stopped) handle = v.requestVideoFrameCallback(onFrame);
-      };
-      handle = v.requestVideoFrameCallback(onFrame);
+    let fixing = null;
+    let fails = 0;
+    let nextTry = 0;
+    let fixTold = false;
+    let okFix = null;
+    function attach(c) {
+      if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
+      handle = null;
+      cam = c;
+      v = c.video;
+      const tracks = c.stream && typeof c.stream.getVideoTracks === 'function' ? c.stream.getVideoTracks() : [];
+      track = tracks[0] || null;
+      rvfc = typeof v.requestVideoFrameCallback === 'function';
+      seen = frames;
+      lastTime = null;
+      if (rvfc) {
+        const mine = v;
+        const onFrame = () => {
+          if (mine !== v) return;
+          frames++;
+          if (!stopped) handle = mine.requestVideoFrameCallback(onFrame);
+        };
+        handle = mine.requestVideoFrameCallback(onFrame);
+      }
     }
+    attach(p.cam);
     const fail = (e) => {
       if (p.onError) p.onError(e);
     };
+    const msgOf = (e) => (e && e.message ? e.message : String(e));
+    const noteFix = (f, ok, e) => {
+      if (!p.onRevive) return;
+      try {
+        p.onRevive(ok ? { why: f.why, did: f.did, ok } : { why: f.why, did: f.did, ok, error: msgOf(e) });
+      } catch (x) {
+        fail(x);
+      }
+    };
+    const fixOk = (f) => {
+      fixing = null;
+      okFix = { at: now(), f };
+      noteFix(f, true);
+    };
+    const fixFailed = (f, e) => {
+      fixing = null;
+      countFail(f, e);
+    };
+    const countFail = (f, e) => {
+      fails++;
+      nextTry = now() + Math.min(REVIVE_GAP_MS * 2 ** (fails - 1), REVIVE_MAX_GAP_MS);
+      noteFix(f, false, e);
+      if (fails >= REVIVE_TELL && !fixTold) {
+        fixTold = true;
+        fail(new Error('カメラを動かし直せない（' + f.did + '・' + fails + ' 回続けて・' + msgOf(e) + '）'));
+      }
+    };
+    const stuck = () => (track && track.readyState === 'ended' ? 'track ended' : v.paused === true ? 'video paused' : '');
+    const expire = (t) => {
+      if (!fixing || t - fixing.at < REVIVE_WAIT_MS) return false;
+      const f = fixing;
+      fixFailed(f, new Error(f.done ? f.did + ' の後 ' + REVIVE_WAIT_MS + ' ms 新しいコマが来ない' : f.did + ' が ' + REVIVE_WAIT_MS + ' ms で終わらない'));
+      return true;
+    };
+    function revive(why) {
+      if (stopped) return 'stopped';
+      const t = now();
+      if (fixing && !expire(t)) return 'busy';
+      const ended = !!track && track.readyState === 'ended';
+      if (!ended && v.paused !== true) return 'ok';
+      if (ended && machine.inCall) return 'call';
+      if (okFix) {
+        const since = staleSince !== null ? staleSince : t;
+        if (since - okFix.at < REVIVE_GAP_MS) {
+          countFail(okFix.f, new Error('動かし直した後 ' + Math.round((since - okFix.at) / 1000) + ' 秒でまた止まった'));
+        }
+        okFix = null;
+      }
+      if (why !== 'wait' && t < nextTry) return 'later';
+      const f = { at: t, did: ended ? 'reopen' : 'play', why };
+      fixing = f;
+      let work;
+      try {
+        if (ended) {
+          if (!p.reopen) throw new Error('取り直す口が無い');
+          work = Promise.resolve(p.reopen()).then((c) => {
+            if (fixing !== f || stopped) {
+              if (c && c.stop) c.stop();
+              return;
+            }
+            const old = cam;
+            attach(c);
+            try {
+              if (old && old.stop) old.stop();
+            } catch (e) {
+              fail(e);
+            }
+            if (p.onCamera) p.onCamera(c);
+          });
+        } else work = Promise.resolve(v.play());
+      } catch (e) {
+        work = Promise.reject(e);
+      }
+      work.then(
+        () => {
+          if (fixing !== f) return;
+          const still = stuck();
+          if (still) fixFailed(f, new Error(f.did + ' の後も ' + still));
+          else f.done = true;
+        },
+        (e) => {
+          if (fixing === f) fixFailed(f, e);
+        },
+      );
+      return f.did;
+    }
     const stall = (on) => {
       if (!p.onStall) return;
       try {
@@ -593,6 +703,7 @@ const Presence = (() => {
       else if (typeof v.currentTime === 'number') f = v.currentTime !== lastTime;
       seen = frames;
       lastTime = v.currentTime;
+      if (v.paused === true) return false;
       if (track && (track.readyState !== 'live' || track.muted)) return false;
       return f;
     };
@@ -610,6 +721,13 @@ const Presence = (() => {
           told = false;
           stall(false);
         }
+        if (fixing) fixOk(fixing);
+        else if (!okFix || t - okFix.at >= REVIVE_GAP_MS) {
+          okFix = null;
+          fails = 0;
+          nextTry = 0;
+          fixTold = false;
+        }
         try {
           const k = 320 / Math.max(vw, vh);
           canvas.width = Math.round(vw * k);
@@ -622,13 +740,16 @@ const Presence = (() => {
           fail(e);
         }
       } else {
+        expire(t);
         if (staleSince === null) staleSince = t;
         if (!told && t - staleSince >= stallMs) {
           told = true;
-          const why = track ? '（track ' + track.readyState + (track.muted ? '・muted' : '') + '）' : '';
-          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + why));
+          const why = [track ? 'track ' + track.readyState + (track.muted ? '・muted' : '') : '', v.paused === true ? 'video paused' : '']
+            .filter(Boolean).join('・');
+          fail(new Error('カメラの新しいコマが ' + Math.round((t - staleSince) / 1000) + ' 秒来ない' + (why ? '（' + why + '）' : '')));
           stall(true);
         }
+        if (t - staleSince >= stallMs) revive('stall');
       }
       let ev = null;
       try {
@@ -647,9 +768,14 @@ const Presence = (() => {
     }
     return {
       tick,
+      revive,
       stop() {
         stopped = true;
+        fixing = null;
         if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
+      },
+      get cam() {
+        return cam;
       },
     };
   }
@@ -681,15 +807,17 @@ const Presence = (() => {
     const canvas = document.createElement('canvas');
     const step = makeTick({
       machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onError: o.onError, onStall: o.onStall,
+      reopen: o.reopen || (o.camera ? undefined : () => openCamera()), onCamera: o.onCamera, onRevive: o.onRevive,
     });
     const timer = setInterval(step.tick, 500);
     return {
       machine,
       setInCall: (v) => machine.setInCall(v, performance.now()),
+      revive: (why) => step.revive(why),
       stop() {
         clearInterval(timer);
         step.stop();
-        cam.stop();
+        step.cam.stop();
         if (own && det.close) det.close();
       },
     };
@@ -1195,9 +1323,81 @@ const Photo = (() => {
     constraintMs: 3000,
     encodeMs: 5000,
     dropMs: 3000,
+    playWaitMs: 1500,
+    frameRefreshMs: 600,
     text: null,
     textWaitMs: 300,
   });
+
+  const GRAB_ERROR_CODES = Object.freeze(['no-frame', 'video-paused', 'track-ended', 'track-muted', 'video-frozen']);
+  const makeErr = (code, text) => {
+    const e = new Error(text);
+    e.code = code;
+    return e;
+  };
+  const checkTrack = (track) => {
+    if (!track) return;
+    if (track.readyState !== 'live') throw makeErr('track-ended', 'カメラの track が終了している（' + track.readyState + '）');
+    if (track.muted === true) throw makeErr('track-muted', 'カメラの track が muted');
+  };
+  function waitNextFrame(src, ms) {
+    if (!(ms > 0)) return Promise.resolve();
+    if (src && typeof src.requestVideoFrameCallback === 'function') {
+      return new Promise((res) => {
+        let done = false;
+        let handle = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(id);
+          res();
+        };
+        const id = setTimeout(() => {
+          if (handle !== null && typeof src.cancelVideoFrameCallback === 'function') {
+            try { src.cancelVideoFrameCallback(handle); } catch (_) {}
+          }
+          finish();
+        }, ms);
+        try {
+          handle = src.requestVideoFrameCallback(finish);
+        } catch (_) {
+          finish();
+        }
+      });
+    }
+    return sleep(Math.min(ms, 50));
+  }
+  async function ensurePlaying(src, playWaitMs, refreshMs) {
+    if (!src || typeof src.paused !== 'boolean' || !src.paused) return false;
+    if (typeof src.play !== 'function') throw makeErr('video-paused', 'カメラの video が一時停止している（play 不可）');
+    try {
+      await within(Promise.resolve(src.play()), playWaitMs, 'video.play');
+    } catch (e) {
+      throw makeErr('video-paused', 'カメラの video を再開できない（' + msg(e) + '）');
+    }
+    if (src.paused === true) throw makeErr('video-paused', 'play 後もカメラの video が一時停止のまま');
+    await waitNextFrame(src, refreshMs);
+    if (src.paused === true) throw makeErr('video-paused', '再開後にカメラの video が再び一時停止した');
+    return true;
+  }
+  function frameHash(ctx, w, h) {
+    if (!ctx || typeof ctx.getImageData !== 'function') return null;
+    let data;
+    try {
+      data = ctx.getImageData(0, 0, w, h).data;
+    } catch (_) {
+      return null;
+    }
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    const u32 = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2);
+    for (let i = 0; i < u32.length; i++) {
+      const v = u32[i];
+      if ((i & 1) === 0) h1 = Math.imul(h1 ^ v, 0x01000193);
+      else h2 = Math.imul(h2 ^ v, 0x01000193);
+    }
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+  }
 
   const msg = (e) => (e && e.message ? e.message : String(e));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1313,6 +1513,11 @@ const Photo = (() => {
     const tracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
     const track = tracks[0] || null;
     const out = { raised: false, restored: null };
+    checkTrack(track);
+    if (typeof src.paused === 'boolean' && src.paused === true) {
+      await ensurePlaying(src, o.playWaitMs, o.frameRefreshMs);
+      out.resumed = true;
+    }
     let before = null;
     let late = false;
     if (o.raise && track && track.readyState === 'live' && typeof track.applyConstraints === 'function') {
@@ -1333,26 +1538,50 @@ const Photo = (() => {
     }
     const canvas = document.createElement('canvas');
     try {
-      const [w, h] = sizeOf(src);
-      const f = fit(w, h, o);
-      if (!f || (typeof src.readyState === 'number' && src.readyState < 2)) {
-        const e = new Error('コマが無い（' + w + '×' + h + '）');
-        e.code = 'no-frame';
-        throw e;
+      const captureOnce = async () => {
+        checkTrack(track);
+        if (typeof src.paused === 'boolean' && src.paused === true) {
+          await ensurePlaying(src, o.playWaitMs, o.frameRefreshMs);
+          out.resumed = true;
+        }
+        const [w, h] = sizeOf(src);
+        const f = fit(w, h, o);
+        if (!f || (typeof src.readyState === 'number' && src.readyState < 2)) {
+          throw makeErr('no-frame', 'コマが無い（' + w + '×' + h + '）');
+        }
+        canvas.width = f.width;
+        canvas.height = f.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(src, 0, 0, f.width, f.height);
+        if (o.sample) out.frame = o.sample(canvas);
+        const hash = frameHash(ctx, f.width, f.height);
+        const enc = (q) => within(new Promise((res, rej) =>
+          canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', q)), o.encodeMs, 'toBlob');
+        let q = o.quality;
+        let blob = await enc(q);
+        while (o.maxBytes > 0 && blob.size > o.maxBytes && q - 0.1 >= o.minQuality - 1e-9) {
+          q = Math.round((q - 0.1) * 10) / 10;
+          blob = await enc(q);
+        }
+        const frameSig = hash !== null ? { bytes: blob.size, hash } : null;
+        return { blob, width: f.width, height: f.height, quality: q, frameSig };
+      };
+      let shot = await captureOnce();
+      const prev = o.lastFrameSig;
+      if (prev && shot.frameSig && shot.frameSig.bytes === prev.bytes && shot.frameSig.hash === prev.hash && typeof src.play === 'function') {
+        try {
+          await within(Promise.resolve(src.play()), o.playWaitMs, 'video.play');
+        } catch (_) {
+        }
+        await waitNextFrame(src, o.frameRefreshMs);
+        shot = await captureOnce();
+        if (shot.frameSig && shot.frameSig.bytes === prev.bytes && shot.frameSig.hash === prev.hash) {
+          if (o.rejectFrozen !== false) throw makeErr('video-frozen', '直前送信と完全に同じ静止フレームが連続している');
+        } else {
+          out.refreshed = true;
+        }
       }
-      canvas.width = f.width;
-      canvas.height = f.height;
-      canvas.getContext('2d').drawImage(src, 0, 0, f.width, f.height);
-      if (o.sample) out.frame = o.sample(canvas);
-      const enc = (q) => within(new Promise((res, rej) =>
-        canvas.toBlob((b) => (b ? res(b) : rej(new Error('JPEG にできない'))), 'image/jpeg', q)), o.encodeMs, 'toBlob');
-      let q = o.quality;
-      let blob = await enc(q);
-      while (o.maxBytes > 0 && blob.size > o.maxBytes && q - 0.1 >= o.minQuality - 1e-9) {
-        q = Math.round((q - 0.1) * 10) / 10;
-        blob = await enc(q);
-      }
-      return Object.assign(out, { blob, width: f.width, height: f.height, quality: q });
+      return Object.assign(out, shot);
     } finally {
       canvas.width = 0;
       canvas.height = 0;
@@ -1391,9 +1620,26 @@ const Photo = (() => {
           st.why = 'no-raise';
           return false;
         }
-        if (!src || !track || track.readyState !== 'live' || typeof track.applyConstraints !== 'function') {
-          st.why = 'no-track';
+        if (!src || !track || track.readyState !== 'live' || track.muted || typeof track.applyConstraints !== 'function') {
+          st.why = track && track.muted ? 'track-muted' : 'no-track';
           return false;
+        }
+        if (typeof src.paused === 'boolean' && src.paused === true) {
+          try {
+            await ensurePlaying(src, o.playWaitMs, o.frameRefreshMs);
+          } catch (e) {
+            st.error = msg(e);
+            st.why = 'video-paused';
+            return false;
+          }
+          if (st.released) {
+            st.why = 'released';
+            return false;
+          }
+          if (track.readyState !== 'live' || track.muted) {
+            st.why = track.muted ? 'track-muted' : 'no-track';
+            return false;
+          }
         }
         const out = { light0: light(src) };
         st.before = typeof track.getConstraints === 'function' ? track.getConstraints() : {};
@@ -1694,7 +1940,8 @@ const Photo = (() => {
       try {
         g = await grab(o.camera, o);
       } catch (e) {
-        return { ok: false, why: e && e.code === 'no-frame' ? 'no-frame' : 'grab', error: msg(e), tries: 0, clicks: 0 };
+        const code = e && typeof e.code === 'string' && GRAB_ERROR_CODES.includes(e.code) ? e.code : 'grab';
+        return { ok: false, why: code, error: msg(e), tries: 0, clicks: 0 };
       }
       const info = { width: g.width, height: g.height, bytes: g.blob.size, raised: g.raised, restored: g.restored };
       if (g.raiseError) info.raiseError = g.raiseError;
@@ -1706,7 +1953,7 @@ const Photo = (() => {
     }
   }
 
-  return { DEFAULTS, LOG, SEND, DROP, fit, frameSampler, grab, hold, send, shoot };
+  return { DEFAULTS, GRAB_ERROR_CODES, LOG, SEND, DROP, fit, frameSampler, grab, hold, send, shoot };
 })();
 const Chime = (() => {
   'use strict';
@@ -1958,7 +2205,7 @@ const Lifecycle = (() => {
   const DEFAULTS = Object.freeze({
     openCall: true,
     tickMs: 1000,
-    callWaitMs: 10000,
+    callWaitMs: 6000,
     graceMs: 60000,
     nearRetryMs: 60000,
     nearSeenMs: 3000,
@@ -1980,8 +2227,8 @@ const Lifecycle = (() => {
   const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
   const SELF_MS = 5000;
   const SELF_WAIT_MS = 1000;
-  const STALE_GONE_MS = 1200000;
-  const STALE_MAX = 2;
+  const STALE_GONE_MS = 960000;
+  const STALE_MAX = 5;
   const STALE_GAP_MS = 300000;
   const RELOAD_VIA_APP = true;
   const RELOAD_ACK_MS = 3000;
@@ -1991,6 +2238,8 @@ const Lifecycle = (() => {
   const RELOAD_COUNTS = Object.freeze({ stale: 1, nocurtain: 0 });
   const TAP_MARK_MS = 30000;
   const BLANK_MS = 15000;
+  const BLANK_TAP_MS = 5000;
+  const BLANK_TAP_GAP_MS = 5000;
   const WHITE_EVERY_MS = 5000;
   const WHITE_GAP_MS = 180000;
   const WHITE_MAX_MS = 3600000;
@@ -2065,6 +2314,7 @@ const Lifecycle = (() => {
     let openPending = o.openCall !== false && o.openNow !== false && o.locked !== true;
     let openUntil = typeof o.openUntil === 'number' ? o.openUntil : null;
     let curtain = null;
+    let curtainHeld = false;
     let near = false;
     let nearDone = false;
     let nearTry = -Infinity;
@@ -2079,12 +2329,17 @@ const Lifecycle = (() => {
     let tapUntil = typeof o.tapUntil === 'number' && isFinite(o.tapUntil) ? o.tapUntil : null;
 
     function curtainActs(acts) {
-      const want = state === 'wait' && (logged || pressedAt !== null);
+      const want = state === 'wait' && (logged || pressedAt !== null || curtainHeld);
       if (want !== curtain) {
         curtain = want;
         acts.push(want ? 'curtain:show' : 'curtain:hide');
       }
       return acts;
+    }
+
+    function holdCurtain(v) {
+      curtainHeld = !!v;
+      return curtainActs([]);
     }
 
     function remember(key) {
@@ -2113,6 +2368,7 @@ const Lifecycle = (() => {
       if (live && state === 'wait') {
         state = 'call';
         pressedAt = null;
+        curtainHeld = false;
         openPending = false;
         nearDone = true;
         misses = 0;
@@ -2234,6 +2490,7 @@ const Lifecycle = (() => {
       lift,
       lower,
       tap,
+      holdCurtain,
       pressed,
       pressFailed,
       reopen,
@@ -2283,7 +2540,7 @@ const Lifecycle = (() => {
   }
 
   function createBlank(opts) {
-    const o = Object.assign({ n: 0, since: null, last: null, ms: BLANK_MS, gapMs: WHITE_GAP_MS, maxMs: WHITE_MAX_MS, holeMs: 3000 }, opts || {});
+    const o = Object.assign({ n: 0, since: null, last: null, ms: BLANK_MS, gapMs: WHITE_GAP_MS, tapMs: BLANK_TAP_MS, tapGapMs: BLANK_TAP_GAP_MS, maxMs: WHITE_MAX_MS, holeMs: 3000 }, opts || {});
     const num = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
     const carried = Number.isInteger(o.n) && o.n > 0 && num(o.since) !== null && num(o.last) !== null;
     let n = carried ? o.n : 0;
@@ -2316,11 +2573,13 @@ const Lifecycle = (() => {
       }
       if (from === null || hole) from = t;
       if (since !== null && t - since >= o.maxMs) stopped = true;
-      if (t - from < o.ms) return null;
+      const ms = p.fast ? o.tapMs : o.ms;
+      const gapMs = p.fast ? o.tapGapMs : o.gapMs;
+      if (t - from < ms) return null;
       white = true;
       if (since === null) since = t;
       if (stopped) return null;
-      if (n > 0 && t - last < o.gapMs) return null;
+      if (n > 0 && t - last < gapMs) return null;
       undo = { n, last };
       n += 1;
       last = t;
@@ -2498,9 +2757,14 @@ const Lifecycle = (() => {
     }
   }
 
-  function reloadPage(g, why, note, still, viaApp = RELOAD_VIA_APP) {
+  function reloadPage(g, why, note, still, viaApp = RELOAD_VIA_APP, onDone = null) {
     const at = Date.now();
     const r = { why, at, via: 'self', result: null };
+    const notify = () => {
+      if (typeof onDone === 'function') {
+        try { onDone(r.result); } catch (_) {}
+      }
+    };
     const s = sessionOf(g);
     try {
       if (s) s.setItem(RELOAD_KEY, JSON.stringify(Object.assign({}, note || {}, { why, at })));
@@ -2513,6 +2777,7 @@ const Lifecycle = (() => {
       } catch (e) {
         r.result = 'error';
       }
+      notify();
     };
     const h = viaApp && g.webkit && g.webkit.messageHandlers ? g.webkit.messageHandlers.frameState : null;
     if (h && typeof h.postMessage === 'function') {
@@ -2531,6 +2796,7 @@ const Lifecycle = (() => {
     g.setTimeout(() => {
       if (g[RELOAD_ACK] === why) {
         r.result = 'ack';
+        notify();
         return;
       }
       if (typeof still === 'function' && !still()) {
@@ -2539,6 +2805,7 @@ const Lifecycle = (() => {
           if (s) s.removeItem(RELOAD_KEY);
         } catch (e) {
         }
+        notify();
         return;
       }
       self();
@@ -2704,6 +2971,7 @@ const Lifecycle = (() => {
       presenceFiles: null,
       hold: 'off:wait',
       presses: [],
+      revives: [],
       shots: [],
       presends: [],
       selfSkips: 0,
@@ -2762,6 +3030,44 @@ const Lifecycle = (() => {
     const curtain = Curtain.create(doc, {
       onTap: () => {
         try {
+          if (machine.state === 'wait' && machine.curtain && !machine.pressing && stale.goneSince !== null &&
+            waitVideos(doc, camera ? camera.video : null).present === 0 && doc.visibilityState !== 'hidden') {
+            const tapNow = Date.now();
+            const inFlight = reloading && (reloading.result === null || reloading.result === 'self');
+            if (!inFlight) push(rec.presses, { at: tapNow, why: 'tap-stale', result: 'reload' });
+            const stillTap = () => machine.state === 'wait' && !machine.pressing && doc.visibilityState !== 'hidden';
+            const onTapDone = (res) => {
+              if (res === 'held' || res === 'error') releaseHoldCurtain();
+            };
+            const asked = ask('nowin', { tapAt: tapNow }, stillTap, onTapDone);
+            if (asked) {
+              if (reloading && reloading.result !== 'error') {
+                const held = machine.holdCurtain(true);
+                if (held.length) apply(held);
+              }
+            } else if (reloading && reloading.result === null) {
+              const held = machine.holdCurtain(true);
+              if (held.length) apply(held);
+              try {
+                const s = sessionOf(g);
+                const cur = s ? JSON.parse(s.getItem(RELOAD_KEY) || 'null') : null;
+                if (s && cur && typeof cur === 'object') s.setItem(RELOAD_KEY, JSON.stringify(Object.assign(cur, { tapAt: tapNow })));
+              } catch (_) {}
+              onReloadDone((res) => {
+                if (res === 'held' || res === 'error') {
+                  if (stillTap() && ask('nowin', { tapAt: tapNow }, stillTap, onTapDone)) {
+                    if (reloading && reloading.result !== 'error') {
+                      const h = machine.holdCurtain(true);
+                      if (h.length) apply(h);
+                    }
+                  } else {
+                    releaseHoldCurtain();
+                  }
+                }
+              });
+            }
+            return;
+          }
           apply(machine.tap(now()));
         } catch (e) {
           err('tap', e);
@@ -2793,6 +3099,7 @@ const Lifecycle = (() => {
     const wallOf = (t) => Math.round(Date.now() - (now() - t));
     let whiteSent = null;
     let reloading = null;
+    let reloadWaiters = [];
     rec.reload = note;
     rec.stale = { n: stale.n, seen: false, stopped: false };
     rec.white = { on: blank.white, n: blank.n, since: blank.since === null ? null : wallOf(blank.since), stopped: false, sent: 0, login: false };
@@ -2818,15 +3125,42 @@ const Lifecycle = (() => {
         err('misses', e);
       }
     };
-    function ask(why, extra, still) {
+    function onReloadDone(fn) {
+      if (typeof fn === 'function' && reloading && reloading.result === null) reloadWaiters.push(fn);
+    }
+    function ask(why, extra, still, onDone) {
       if (reloading && (reloading.result === null || reloading.result === 'self')) return false;
       const n = Object.prototype.hasOwnProperty.call(RELOAD_COUNTS, why) ? stale.n + RELOAD_COUNTS[why] : 0;
       const tap = extra && typeof extra.tapAt === 'number' ? extra.tapAt : machine.tapPending ? machine.tapUntil - TAP_MARK_MS : undefined;
       const sent = Object.assign({}, extra || {}, { n }, tap === undefined ? {} : { tapAt: tap });
-      reloading = reloadPage(g, why, sent, still);
+      const waiters = onDone ? [onDone] : [];
+      reloadWaiters = waiters;
+      reloading = reloadPage(g, why, sent, still, RELOAD_VIA_APP, (res) => {
+        if (reloadWaiters === waiters) reloadWaiters = [];
+        for (const fn of waiters) {
+          try { fn(res); } catch (_) {}
+        }
+      });
       rec.reloadAsk = reloading;
       return true;
     }
+    const postCover = (kind) => {
+      const h = g.webkit && g.webkit.messageHandlers ? g.webkit.messageHandlers.frameState : null;
+      if (!h || typeof h.postMessage !== 'function') return false;
+      try {
+        h.postMessage({ cover: kind });
+        return true;
+      } catch (e) {
+        err('cover', e);
+        return false;
+      }
+    };
+    const releaseHoldCurtain = () => {
+      if (reloading && (reloading.result === null || reloading.result === 'self')) return;
+      const acts = machine.holdCurtain(false);
+      if (acts.length) apply(acts);
+      postCover('clear');
+    };
     function stillWhite() {
       const ok = !blank.shown && !machine.curtain && machine.state !== 'call' && doc.visibilityState !== 'hidden' && !loginVisible(doc, g);
       if (!ok) blank.rearm();
@@ -2857,11 +3191,21 @@ const Lifecycle = (() => {
     let presenceRetryAt = null;
     let presenceLastErr = null;
     let busy = false;
+    let lastSentSig = null;
     let presendAfter = 0;
     let presending = null;
     let hold = null;
     rec.state = 'wait';
     root.dataset.frameState = 'wait';
+
+    function reviveCamera(why = 'wait') {
+      if (!presence || typeof presence.revive !== 'function') return;
+      try {
+        presence.revive(why);
+      } catch (e) {
+        err('presence', e);
+      }
+    }
 
     function holdStart() {
       const call = activeCall;
@@ -3057,14 +3401,18 @@ const Lifecycle = (() => {
           Object.assign(gopts, h.opts());
         }
         gopts.sample = presend ? samplerOf(call) : call.sample;
+        if (lastSentSig) gopts.lastFrameSig = lastSentSig;
         shot.held = gopts.raise === null;
         try {
           got = await Photo.grab(camera, gopts);
         } catch (e) {
-          shot.why = e && e.code === 'no-frame' ? 'no-frame' : 'grab';
+          const codes = Array.isArray(Photo.GRAB_ERROR_CODES) ? Photo.GRAB_ERROR_CODES : ['no-frame'];
+          shot.why = e && typeof e.code === 'string' && codes.includes(e.code) ? e.code : 'grab';
           err('photo', e);
           return;
         }
+        if (got.resumed) shot.resumed = true;
+        if (got.refreshed) shot.refreshed = true;
         shot.grabMs = Math.round(now() - t0);
         shot.width = got.width;
         shot.height = got.height;
@@ -3112,6 +3460,7 @@ const Lifecycle = (() => {
         }
         shot.ok = r.ok;
         shot.why = r.why;
+        if (r.ok && got.frameSig) lastSentSig = got.frameSig;
         if (presend && (r.ok || r.clicks > 0)) {
           presendAfter = now() + p.presendCooldownMs;
           if (inSameCall()) call.lastPhoto = r.ok ? { frame: got.frame, at: now(), presend: !!candidate } : null;
@@ -3179,6 +3528,7 @@ const Lifecycle = (() => {
           curtain.show();
           markBoot('curtainDownMs');
         } else if (a === 'curtain:hide') {
+          if (machine.curtain) return null;
           const wasShown = curtain.shown;
           curtain.hide();
           if (wasShown) {
@@ -3188,12 +3538,16 @@ const Lifecycle = (() => {
           }
         } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap' || a === 'press:retap') {
           lock.hold(true);
+          postCover('press');
           voiceBeforeCall = false;
           lastPress = a.slice(6);
           const started = now();
           const r = Call.press(doc);
           push(rec.presses, { at: Date.now(), why: a.slice(6), result: r });
-          if (r !== 'ok') return machine.pressFailed(now());
+          if (r !== 'ok') {
+            postCover('clear');
+            return machine.pressFailed(now());
+          }
           markBoot('pressedMs', started);
           openPressWaiting = a === 'press:open';
           machine.pressed();
@@ -3203,9 +3557,24 @@ const Lifecycle = (() => {
           stale.pressLate();
           push(rec.presses, { at: Date.now(), why: 'late', result: 'no-call' });
           saveMisses();
+          reviveCamera('wait');
           if (!returning && doc.visibilityState !== 'hidden') {
-            ask('nowin', lastPress === 'tap' ? { tapAt: Date.now() } : null, () =>
-              machine.state === 'wait' && !(machine.pressing && lastPress === 'tap') && doc.visibilityState !== 'hidden');
+            const onLateDone = (res) => {
+              if (res === 'held' || res === 'error') releaseHoldCurtain();
+            };
+            const asked = ask('nowin', lastPress === 'tap' ? { tapAt: Date.now() } : null, () =>
+              machine.state === 'wait' && !(machine.pressing && lastPress === 'tap') && doc.visibilityState !== 'hidden', onLateDone);
+            if (asked) {
+              if (reloading && reloading.result !== 'error') return machine.holdCurtain(true);
+              return null;
+            }
+            if (reloading && (reloading.result === null || reloading.result === 'self')) {
+              if (reloading.result === null) onReloadDone(onLateDone);
+              return machine.holdCurtain(true);
+            }
+            postCover('clear');
+          } else {
+            postCover('clear');
           }
         } else if (a.startsWith('skip:')) {
           push(rec.presses, { at: Date.now(), why: a.slice(5), result: 'skipped' });
@@ -3251,6 +3620,7 @@ const Lifecycle = (() => {
           if (listen) listen.stop();
           listen = null;
           holdEnd();
+          reviveCamera('wait');
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -3304,7 +3674,7 @@ const Lifecycle = (() => {
           if (!asked) stale.rearm();
         }
         const login = visible && !blank.shown && loginVisible(doc, g);
-        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login });
+        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast: machine.tapPending });
         if (blank.white && (whiteSent === null || t - whiteSent >= WHITE_EVERY_MS)) {
           const h = g.webkit && g.webkit.messageHandlers ? g.webkit.messageHandlers.frameState : null;
           if (h && typeof h.postMessage === 'function') {
@@ -3417,6 +3787,11 @@ const Lifecycle = (() => {
             stalled = !!on;
             setFault();
           },
+          reopen: cfg.camera ? undefined : () => Presence.openCamera(),
+          onCamera: (c) => {
+            camera = c;
+          },
+          onRevive: (r) => push(rec.revives, Object.assign({ at: Date.now() }, r)),
         });
         rec.presence = 'on';
         presenceRetryAt = null;

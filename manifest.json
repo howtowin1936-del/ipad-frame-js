@@ -1,12 +1,12 @@
 {
  "files": {
-  "bundle.js": "9c24be5ff02987e55854756261d4a4c7d083a6528ec83f11c46fbe9426afab3b",
+  "bundle.js": "da79e567185c2a839ced7bd1703e868f5d94b6862276219314c4f8f247b6f276",
   "call.js": "c3a034dd8bb9612140292f20b78a854d33bc0e1cc46e7ed924b003268c2b4b93",
   "chime.js": "a875631e9d64ccfe61167cfc6109da80bf1b7966194a76927051cb2567d28649",
   "curtain.js": "8a8277e74a327d4bdf5795239b72d8f7b8558f47f159182b7e984cd56964abd6",
   "frame.css": "ab73ef6e399f03bac4f20db91560c8b218459216bb1446b7e8c994747f3989c5",
   "heartbeat.js": "f8eba3098b5557490e6c09589bdba0ae035509d9ef3165824ebfbef4e9b8b84d",
-  "lifecycle.js": "7f6578d78b32b434fffbd704964b7d3745c2ab34b80a56ce998dcd2fd37279a0",
+  "lifecycle.js": "2455abadc5fe4ae9985580531e6b30e17da44e8b35321d0e8835c8663e170949",
   "listen.js": "32920ba5325060a30d4bd5e525352ecb3ad96b09a14b8dbf32bac1c470facf0f",
   "loader.js": "1c11f0cd596459b4b4a7f683f0a65683ee73fa904b7b81c8d3047749d7f07e53",
   "lockdown.js": "4212e1888884cbdc5623f6983880b79cbaea81e8014ecb919270c9bf3cca9f98",
@@ -16,8 +16,8 @@
   "mediapipe/vision_wasm_internal.js.txt": "2aa5fd3fdd3d8208cd7587df0bb19fb6925c4ea16a76dd025aedc1f64d6a6309",
   "mediapipe/vision_wasm_internal.wasm": "225bc06c0f51a9cf31fea0e9e0b0243e9e01fb5ef332cc1a7fa6656dbdfdaabf",
   "overlay.js": "69d3fdf8e9f11668f1dab477ffa09e18ca8ee89fadeb9d122a95ed8241feb6fb",
-  "photo.js": "95d1ec671fb5bdafe1113e5900c78061c944edf9731c468cfaa726f3cfe48688",
-  "presence.js": "b69e6ca5b8239ed54a9d175e2746485397e3e0680d710cfa005431718d5c0bd9"
+  "photo.js": "a82292a4fb80a566475d5ce4a83a93ffd27bd732110c06f194422e48cea4e609",
+  "presence.js": "008eb52bbd16876ddaab08bfe84bf951e368c3af7a0d9b7efe4bcae530739be1"
  },
- "version": 20261209031122
+ "version": 20261209153559
 }

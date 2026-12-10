@@ -143,13 +143,16 @@ const Presence = (() => {
 
   const DEFAULTS = Object.freeze({
     nearWidth: 0.15,
-    frontal: 0.35,
+    frontal: 0.45,
+    eyeRatio: 0.88,
+    irisOff: 0.2,
     minScore: 0.5,
-    holdMs: 2000,
+    holdMs: 900,
     hitRatio: 0.75,
     graceMs: 1250,
     maxGapMs: 1500,
     moveMax: 0.2,
+    awayMs: 3000,
     absentMs: 60000,
     stallMs: 10000,
   });
@@ -160,7 +163,13 @@ const Presence = (() => {
     wasm: Object.freeze({ name: 'mediapipe/vision_wasm_internal.wasm', sha256: '225bc06c0f51a9cf31fea0e9e0b0243e9e01fb5ef332cc1a7fa6656dbdfdaabf' }),
     vision: Object.freeze({ name: 'mediapipe/vision_bundle.js.txt', sha256: '9c2d4373d0f50dfcc91b07b6a884a74c42e163e067757b40fcf24b0edf800f3d' }),
     model: Object.freeze({ name: 'mediapipe/blaze_face_short_range.tflite', sha256: 'b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f' }),
+    landmarker: Object.freeze({ name: 'mediapipe/face_landmarker.task', sha256: '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff' }),
   });
+  const REQUIRED = Object.freeze(['glue', 'wasm', 'vision', 'model']);
+  const LM_SLOW_MS = 500;
+  const LM_SLOW_MAX = 3;
+  const LM_MATCH = 0.25;
+  const GAZE_MAX = 600;
 
   function judgeFace(face, frameW, o) {
     const score = face && typeof face.score === 'number' ? face.score : 0;
@@ -176,7 +185,22 @@ const Presence = (() => {
       const b = k[5].x - k[2].x;
       if (a * b > 0) turn = Math.min(Math.abs(a), Math.abs(b)) / Math.max(Math.abs(a), Math.abs(b));
     }
-    return { seen, near: seen && ratio >= o.nearWidth, frontal: seen && turn >= o.frontal, ratio, turn, score, x };
+    const near = seen && ratio >= o.nearWidth;
+    const gz = face ? face.gaze : undefined;
+    let mode = 'turn';
+    let gazeOk = turn >= o.frontal;
+    let eyeRatio = null;
+    let irisOff = null;
+    if (gz === null) {
+      mode = 'lm';
+      gazeOk = false;
+    } else if (gz && typeof gz.eyeRatio === 'number' && isFinite(gz.eyeRatio)) {
+      mode = 'lm';
+      eyeRatio = gz.eyeRatio;
+      irisOff = typeof gz.irisOff === 'number' && isFinite(gz.irisOff) ? gz.irisOff : null;
+      gazeOk = eyeRatio >= o.eyeRatio && (irisOff === null || irisOff <= o.irisOff);
+    }
+    return { seen, near, frontal: seen && turn >= o.frontal, looking: near && gazeOk, mode, eyeRatio, irisOff, ratio, turn, score, x };
   }
 
   function createMachine(opts, boot) {
@@ -187,33 +211,11 @@ const Presence = (() => {
     let lastObs = null;
     let lastFace = null;
     let lastSeen = null;
+    let lastLook = null;
+    let armed = false;
+    let lastLookHold = null;
 
-    function observe(t, faces, frameW) {
-      if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
-      if (lastObs !== null && t - lastObs > o.maxGapMs) tracks = [];
-      lastObs = t;
-      const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
-      const any = js.some((j) => j.seen);
-      if (js.some((j) => j.near)) lastSeen = t;
-      const cands = js.filter((j) => j.near && j.frontal);
-      if (boot && any) {
-        boot.mark('firstFaceMs');
-        boot.count('faceHits');
-        if (js.some((j) => j.near)) boot.mark('firstNearMs');
-        if (js.some((j) => j.frontal)) boot.mark('firstFrontalMs');
-        if (cands.length) boot.count('nearFrontalHits');
-      }
-
-      if (state === 'lit') {
-        if (any) lastFace = t;
-        if (!inCall && t - lastFace >= o.absentMs) {
-          state = 'waiting';
-          tracks = [];
-          return 'lower';
-        }
-        return null;
-      }
-
+    function follow(t, cands) {
       tracks = tracks.filter((k) => t - k.lastHit <= o.graceMs);
       const pairs = [];
       tracks.forEach((k, i) =>
@@ -246,12 +248,58 @@ const Presence = (() => {
           if (boot) boot.mark('nearFrontalStartMs');
         }
       });
-      const ready = tracks.some(
+      return tracks.some(
         (k) => k.lastHit === t && t - k.start >= o.holdMs && k.obs.filter((w) => w.hit).length / k.obs.length >= o.hitRatio,
       );
-      if (ready) {
+    }
+
+    function observe(t, faces, frameW) {
+      if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
+      if (lastObs !== null && t - lastObs > o.maxGapMs) tracks = [];
+      lastObs = t;
+      const js = (Array.isArray(faces) ? faces : []).map((f) => judgeFace(f, frameW, o));
+      const any = js.some((j) => j.seen);
+      if (js.some((j) => j.near)) lastSeen = t;
+      const cands = js.filter((j) => j.looking);
+      if (boot && any) {
+        boot.mark('firstFaceMs');
+        boot.count('faceHits');
+        if (js.some((j) => j.near)) boot.mark('firstNearMs');
+        if (js.some((j) => j.frontal)) boot.mark('firstFrontalMs');
+        if (cands.length) boot.count('nearFrontalHits');
+      }
+
+      if (state === 'lit') {
+        if (any) lastFace = t;
+        if (cands.length) lastLook = t;
+        if (inCall) {
+          tracks = [];
+          return null;
+        }
+        if (t - lastFace >= o.absentMs) {
+          state = 'waiting';
+          armed = false;
+          tracks = [];
+          return 'lower';
+        }
+        if (!armed && t - lastLook >= o.awayMs) {
+          armed = true;
+          tracks = [];
+        }
+        if (!follow(t, cands)) return null;
+        lastLookHold = t;
+        if (!armed) return null;
+        armed = false;
+        tracks = [];
+        return 'lift';
+      }
+
+      if (follow(t, cands)) {
         state = 'lit';
+        armed = false;
         lastFace = t;
+        lastLook = t;
+        lastLookHold = t;
         tracks = [];
         return 'lift';
       }
@@ -260,7 +308,12 @@ const Presence = (() => {
 
     function setInCall(v, t) {
       inCall = !!v;
-      if (!inCall && state === 'lit' && typeof t === 'number') lastFace = t;
+      if (!inCall && state === 'lit' && typeof t === 'number') {
+        lastFace = t;
+        lastLook = t;
+        armed = false;
+        tracks = [];
+      }
     }
 
     return {
@@ -275,6 +328,12 @@ const Presence = (() => {
       get lastSeen() {
         return lastSeen;
       },
+      get lastLookHold() {
+        return lastLookHold;
+      },
+      get armed() {
+        return armed;
+      },
       options: o,
     };
   }
@@ -288,6 +347,84 @@ const Presence = (() => {
       score: d.categories && d.categories[0] ? d.categories[0].score : 0,
       keypoints: (d.keypoints || []).map((p) => ({ x: p.x, y: p.y })),
     }));
+  }
+
+  const EYE_LOOKS = [
+    'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft', 'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight', 'eyeLookDownLeft',
+    'eyeLookDownRight',
+  ];
+  const r3 = (v) => (typeof v === 'number' && isFinite(v) ? Math.round(v * 1000) / 1000 : null);
+
+  function anglesOf(mat) {
+    const d = mat && mat.data;
+    if (!d || d.length < 16 || (mat.rows !== undefined && mat.rows !== 4) || (mat.columns !== undefined && mat.columns !== 4)) {
+      return { yaw: null, pitch: null };
+    }
+    const R = (i, j) => d[j * 4 + i];
+    const deg = 180 / Math.PI;
+    const yaw = Math.asin(Math.max(-1, Math.min(1, -R(2, 0)))) * deg;
+    const pitch = Math.atan2(R(2, 1), R(2, 2)) * deg;
+    return { yaw: isFinite(yaw) ? Math.round(yaw * 10) / 10 : null, pitch: isFinite(pitch) ? Math.round(pitch * 10) / 10 : null };
+  }
+
+  function gazeOf(pts, shapes, mat) {
+    if (!Array.isArray(pts) || pts.length < 474) return null;
+    const X = (i) => (pts[i] && typeof pts[i].x === 'number' ? pts[i].x : NaN);
+    const a = X(133) - X(33);
+    const b = X(263) - X(362);
+    const wa = Math.abs(a);
+    const wb = Math.abs(b);
+    const big = Math.max(wa, wb);
+    if (!(big > 0)) return null;
+    const x = (X(33) + X(133) + X(263) + X(362)) / 4;
+    if (!isFinite(x)) return null;
+    const eyeRatio = Math.min(wa, wb) / big;
+    let irisOff = null;
+    if (wa > 0 && wb > 0) {
+      const v = Math.abs(((X(468) - X(33)) / a + (X(473) - X(362)) / b) / 2 - 0.5);
+      if (isFinite(v)) irisOff = v;
+    }
+    const cats = shapes && Array.isArray(shapes.categories) ? shapes.categories : [];
+    const eyeLook = {};
+    for (const n of EYE_LOOKS) {
+      const c = cats.find((q) => q && q.categoryName === n);
+      eyeLook[n] = c ? r3(c.score) : null;
+    }
+    const { yaw, pitch } = anglesOf(mat);
+    return { x, eyeRatio, irisOff, yaw, pitch, eyeLook };
+  }
+
+  function attachGaze(faces, res, frameW) {
+    const lms = res && Array.isArray(res.faceLandmarks) ? res.faceLandmarks : [];
+    const bs = res && Array.isArray(res.faceBlendshapes) ? res.faceBlendshapes : [];
+    const ms = res && Array.isArray(res.facialTransformationMatrixes) ? res.facialTransformationMatrixes : [];
+    const gs = lms.map((pts, i) => gazeOf(pts, bs[i], ms[i]));
+    const xs = faces.map((f) => {
+      const w = f.box && typeof f.box.width === 'number' ? f.box.width : 0;
+      const ox = f.box && typeof f.box.originX === 'number' ? f.box.originX : null;
+      return ox !== null && frameW > 0 ? (ox + w / 2) / frameW : null;
+    });
+    const pairs = [];
+    xs.forEach((fx, i) =>
+      gs.forEach((g, j) => {
+        if (!g) return;
+        const d = fx === null ? 0 : Math.abs(g.x - fx);
+        if (d <= LM_MATCH) pairs.push([d, i, j]);
+      }),
+    );
+    pairs.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2]);
+    const usedF = new Set();
+    const usedG = new Set();
+    faces.forEach((f) => {
+      f.gaze = null;
+    });
+    for (const [, i, j] of pairs) {
+      if (usedF.has(i) || usedG.has(j)) continue;
+      usedF.add(i);
+      usedG.add(j);
+      faces[i].gaze = gs[j];
+    }
+    return faces;
   }
 
   async function sha256Hex(bytes) {
@@ -399,9 +536,11 @@ const Presence = (() => {
     const files = {};
     const where = {};
     const saves = [];
+    const keys = Array.isArray(o.keys) ? o.keys : REQUIRED;
     await Promise.all(
-      Object.keys(FILES).map(async (k) => {
+      keys.map(async (k) => {
         const f = FILES[k];
+        if (!f) throw new Error(k + ': FILES に無い');
         let late = null;
         if (store) {
           const reading = Promise.resolve().then(() => store.get(f.name));
@@ -476,44 +615,80 @@ const Presence = (() => {
     return hand.value;
   }
 
-  async function loadDetector(opts) {
+  let taskQueue = Promise.resolve();
+  function createTask(files, kind, taskOpts) {
+    const run = async () => {
+      const dec = new TextDecoder();
+      const factory = runVendor(dec.decode(files.glue), 'ModuleFactory');
+      const Vision = runVendor(dec.decode(files.vision), 'Vision');
+      if (typeof factory !== 'function') throw new Error('読み込み役の JS が ModuleFactory を作らない');
+      if (!Vision || !Vision[kind]) throw new Error('vision_bundle が ' + kind + ' を作らない');
+      let wasmFail;
+      const wasmFailed = new Promise((_, rej) => {
+        wasmFail = rej;
+      });
+      const g = globalThis;
+      const had = Object.prototype.hasOwnProperty.call(g, 'ModuleFactory');
+      const keep = g.ModuleFactory;
+      const mine = (m) =>
+        factory(
+          Object.assign(m || {}, {
+            instantiateWasm(imports, ok) {
+              WebAssembly.instantiate(files.wasm, imports).then((r) => ok(r.instance), (e) => wasmFail(e));
+              return {};
+            },
+          }),
+        );
+      g.ModuleFactory = mine;
+      try {
+        return await Promise.race([
+          Vision[kind].createFromOptions({ wasmLoaderPath: '', wasmBinaryPath: 'vision_wasm_internal.wasm' }, taskOpts),
+          wasmFailed,
+        ]);
+      } finally {
+        if (g.ModuleFactory === mine) {
+          if (had) g.ModuleFactory = keep;
+          else delete g.ModuleFactory;
+        }
+      }
+    };
+    const p = taskQueue.then(run, run);
+    taskQueue = p.catch(() => {});
+    return p;
+  }
+
+  async function loadDetectorWith(opts) {
     const o = opts || {};
     const got = await loadFiles(o);
     if (o.onFiles) o.onFiles(got.from);
-    const { glue, wasm, vision, model } = got.files;
-    const dec = new TextDecoder();
-    const factory = runVendor(dec.decode(glue), 'ModuleFactory');
-    const Vision = runVendor(dec.decode(vision), 'Vision');
-    if (typeof factory !== 'function') throw new Error('読み込み役の JS が ModuleFactory を作らない');
-    if (!Vision || !Vision.FaceDetector) throw new Error('vision_bundle が FaceDetector を作らない');
-    let wasmFail;
-    const wasmFailed = new Promise((_, rej) => {
-      wasmFail = rej;
+    const det = await createTask(got.files, 'FaceDetector', {
+      baseOptions: { modelAssetBuffer: got.files.model, delegate: 'CPU' },
+      runningMode: 'IMAGE',
+      minDetectionConfidence: o.minScore || DEFAULTS.minScore,
     });
-    globalThis.ModuleFactory = (m) =>
-      factory(
-        Object.assign(m || {}, {
-          instantiateWasm(imports, ok) {
-            WebAssembly.instantiate(wasm, imports).then((r) => ok(r.instance), (e) => wasmFail(e));
-            return {};
-          },
-        }),
-      );
-    try {
-      return await Promise.race([
-        Vision.FaceDetector.createFromOptions(
-          { wasmLoaderPath: '', wasmBinaryPath: 'vision_wasm_internal.wasm' },
-          {
-            baseOptions: { modelAssetBuffer: model, delegate: 'CPU' },
-            runningMode: 'IMAGE',
-            minDetectionConfidence: o.minScore || DEFAULTS.minScore,
-          },
-        ),
-        wasmFailed,
-      ]);
-    } finally {
-      delete globalThis.ModuleFactory;
-    }
+    return { det, files: got.files };
+  }
+
+  async function loadDetector(opts) {
+    return (await loadDetectorWith(opts)).det;
+  }
+
+  async function loadLandmarker(opts) {
+    const o = opts || {};
+    const base = o.files || {};
+    const keys = ['landmarker'].concat(['glue', 'wasm', 'vision'].filter((k) => !(base[k] instanceof Uint8Array)));
+    const got = await loadFiles(Object.assign({}, o, { keys, onError: undefined }));
+    const files = Object.assign({}, base, got.files);
+    const ms = o.minScore || DEFAULTS.minScore;
+    return createTask(files, 'FaceLandmarker', {
+      baseOptions: { modelAssetBuffer: files.landmarker, delegate: 'CPU' },
+      runningMode: 'IMAGE',
+      numFaces: 2,
+      outputFaceBlendshapes: true,
+      outputFacialTransformationMatrixes: true,
+      minFaceDetectionConfidence: ms,
+      minFacePresenceConfidence: ms,
+    });
   }
 
   function watchFirstFrame(video, onFirstFrame) {
@@ -579,6 +754,11 @@ const Presence = (() => {
     let nextTry = 0;
     let fixTold = false;
     let okFix = null;
+    const mo = machine.options;
+    let lm = p.landmarker || null;
+    let lmSlow = 0;
+    let lmTold = false;
+    const gaze = [];
     function attach(c) {
       if (rvfc && handle !== null && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(handle);
       handle = null;
@@ -604,6 +784,27 @@ const Presence = (() => {
       if (p.onError) p.onError(e);
     };
     const msgOf = (e) => (e && e.message ? e.message : String(e));
+    function dropLandmarker(why) {
+      const x = lm;
+      lm = null;
+      lmSlow = 0;
+      if (x && typeof x.close === 'function') {
+        try {
+          x.close();
+        } catch (e) {
+        }
+      }
+      if (!lmTold) {
+        lmTold = true;
+        fail(new Error('目線の判定（段 2）を使えない（' + why + '）。横向きの数（turn）だけで判定する'));
+      }
+    }
+    function setLandmarker(x) {
+      if (stopped || !x || typeof x.detect !== 'function') return false;
+      lm = x;
+      lmSlow = 0;
+      return true;
+    }
     const noteFix = (f, ok, e) => {
       if (!p.onRevive) return;
       try {
@@ -712,6 +913,8 @@ const Presence = (() => {
       const t = now();
       let faces = [];
       let w = canvas.width || 320;
+      let nearNow = false;
+      let lmMs = null;
       const vw = v.videoWidth || v.width;
       const vh = v.videoHeight || v.height;
       const ok = fresh() && vw > 0 && vh > 0 && !(typeof v.readyState === 'number' && v.readyState < 2);
@@ -736,6 +939,22 @@ const Presence = (() => {
           if (boot) boot.count('detections');
           faces = toFaces(det.detect(canvas));
           w = canvas.width;
+          nearNow = faces.some((f) => judgeFace(f, w, mo).near);
+          if (lm && nearNow) {
+            const t1 = now();
+            let res = null;
+            try {
+              res = lm.detect(canvas);
+            } catch (e) {
+              dropLandmarker('例外: ' + msgOf(e));
+            }
+            if (res) {
+              lmMs = now() - t1;
+              attachGaze(faces, res, w);
+              lmSlow = lmMs > LM_SLOW_MS ? lmSlow + 1 : 0;
+              if (lmSlow >= LM_SLOW_MAX) dropLandmarker('1 回 ' + LM_SLOW_MS + 'ms 超が ' + LM_SLOW_MAX + ' 回続いた');
+            }
+          }
         } catch (e) {
           fail(e);
         }
@@ -764,11 +983,33 @@ const Presence = (() => {
       } catch (e) {
         fail(e);
       }
+      try {
+        if (p.onLook && machine.lastLookHold === t) p.onLook();
+      } catch (e) {
+        fail(e);
+      }
+      if (nearNow) {
+        const js = faces.map((f) => judgeFace(f, w, mo));
+        let i = js.findIndex((j) => j.looking);
+        if (i < 0) i = js.reduce((b, j, k) => (j.near && (b < 0 || j.ratio > js[b].ratio) ? k : b), -1);
+        if (i >= 0) {
+          const j = js[i];
+          const gz = faces[i].gaze || null;
+          gaze.push({
+            t: Math.round(t), near: j.near, looking: j.looking, mode: j.mode, eyeRatio: r3(j.eyeRatio), irisOff: r3(j.irisOff),
+            turn: r3(j.turn), yaw: gz ? gz.yaw : null, pitch: gz ? gz.pitch : null, eyeLook: gz ? gz.eyeLook : null,
+            ms: lmMs === null ? null : Math.round(lmMs),
+          });
+          if (gaze.length > GAZE_MAX) gaze.splice(0, gaze.length - GAZE_MAX);
+        }
+      }
       return ev;
     }
     return {
       tick,
       revive,
+      setLandmarker,
+      dropLandmarker,
       stop() {
         stopped = true;
         fixing = null;
@@ -777,6 +1018,10 @@ const Presence = (() => {
       get cam() {
         return cam;
       },
+      get landmarker() {
+        return lm;
+      },
+      gaze,
     };
   }
 
@@ -786,16 +1031,20 @@ const Presence = (() => {
     if (o.camera) watchFirstFrame(o.camera.video, o.onFirstFrame);
     const machine = createMachine(o.options, boot);
     const own = !o.detector;
-    const det =
-      o.detector ||
-      (await loadDetector({
+    let det = o.detector;
+    let files = null;
+    if (!det) {
+      const got = await loadDetectorWith({
         getFile: o.getFile,
         baseUrl: o.baseUrl,
         store: o.store,
         minScore: machine.options.minScore,
         onError: o.onError,
         onFiles: o.onFiles,
-      }));
+      });
+      det = got.det;
+      files = got.files;
+    }
     if (boot) boot.mark('detectorReadyMs');
     let cam;
     try {
@@ -806,26 +1055,59 @@ const Presence = (() => {
     }
     const canvas = document.createElement('canvas');
     const step = makeTick({
-      machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onError: o.onError, onStall: o.onStall,
-      reopen: o.reopen || (o.camera ? undefined : () => openCamera()), onCamera: o.onCamera, onRevive: o.onRevive,
+      machine, cam, det, canvas, boot, onLift: o.onLift, onLower: o.onLower, onSeen: o.onSeen, onLook: o.onLook, onError: o.onError,
+      onStall: o.onStall, reopen: o.reopen || (o.camera ? undefined : () => openCamera()), onCamera: o.onCamera, onRevive: o.onRevive,
+      landmarker: o.landmarker || null,
     });
+    let stopped = false;
+    const make = o.landmarker
+      ? null
+      : o.loadLandmarker ||
+        (own
+          ? () => loadLandmarker({ files, getFile: o.getFile, baseUrl: o.baseUrl, store: o.store, minScore: machine.options.minScore })
+          : null);
+    const lmState = make
+      ? Promise.resolve()
+          .then(make)
+          .then((x) => {
+            if (stopped) {
+              if (x && typeof x.close === 'function') x.close();
+              return 'stopped';
+            }
+            if (!step.setLandmarker(x)) {
+              if (x && typeof x.close === 'function') x.close();
+              throw new Error('detect の無い物が返った');
+            }
+            return 'on';
+          })
+          .catch((e) => {
+            if (stopped) return 'stopped';
+            step.dropLandmarker('作れない: ' + (e && e.message ? e.message : String(e)));
+            return 'off';
+          })
+      : Promise.resolve(o.landmarker ? 'on' : 'none');
     const timer = setInterval(step.tick, 500);
     return {
       machine,
       setInCall: (v) => machine.setInCall(v, performance.now()),
       revive: (why) => step.revive(why),
+      gaze: step.gaze,
+      landmarker: lmState,
       stop() {
+        stopped = true;
         clearInterval(timer);
+        const x = step.landmarker;
         step.stop();
         step.cam.stop();
         if (own && det.close) det.close();
+        if (x && x !== o.landmarker && typeof x.close === 'function') x.close();
       },
     };
   }
 
   return {
-    DEFAULTS, BASE_URL, FILES, judgeFace, createMachine, toFaces, sha256Hex, fetchFrom, idbStore, loadFiles, runVendor, loadDetector, openCamera,
-    makeTick, start,
+    DEFAULTS, BASE_URL, FILES, REQUIRED, judgeFace, createMachine, toFaces, gazeOf, attachGaze, sha256Hex, fetchFrom, idbStore, loadFiles,
+    runVendor, loadDetector, loadLandmarker, openCamera, makeTick, start,
   };
 })();
 const Lockdown = (() => {
@@ -2319,6 +2601,7 @@ const Lifecycle = (() => {
     let nearDone = false;
     let nearTry = -Infinity;
     let seenAt = null;
+    let lookAt = null;
     let noted = null;
     let pendingKey = null;
     let ghostAt = null;
@@ -2421,7 +2704,7 @@ const Lifecycle = (() => {
           acts.push('press:time');
         }
       }
-      const fresh = seenAt !== null && t - seenAt <= o.nearSeenMs;
+      const fresh = lookAt !== null && t - lookAt <= o.nearSeenMs;
       if (state === 'wait' && logged && pressedAt === null && near && fresh && !nearDone && !halted() && t - nearTry >= o.nearRetryMs) {
         pressedAt = t;
         nearTry = t;
@@ -2434,10 +2717,15 @@ const Lifecycle = (() => {
       if (typeof t === 'number' && isFinite(t)) seenAt = t;
     }
 
+    function look(t) {
+      if (typeof t === 'number' && isFinite(t)) lookAt = t;
+    }
+
     function lift(t) {
       const acts = [];
       near = true;
       seen(t);
+      look(t);
       nearDone = state === 'call';
       if (state === 'wait' && logged && pressedAt === null && !halted()) {
         pressedAt = t;
@@ -2487,6 +2775,7 @@ const Lifecycle = (() => {
       times: sched.mins,
       observe,
       seen,
+      look,
       lift,
       lower,
       tap,
@@ -2972,6 +3261,7 @@ const Lifecycle = (() => {
       hold: 'off:wait',
       presses: [],
       revives: [],
+      gaze: [],
       shots: [],
       presends: [],
       selfSkips: 0,
@@ -3777,6 +4067,7 @@ const Lifecycle = (() => {
             },
           },
           onSeen: () => machine.seen(now()),
+          onLook: () => machine.look(now()),
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
           onFiles: (from) => {
@@ -3794,6 +4085,7 @@ const Lifecycle = (() => {
           onRevive: (r) => push(rec.revives, Object.assign({ at: Date.now() }, r)),
         });
         rec.presence = 'on';
+        if (Array.isArray(presence.gaze)) rec.gaze = presence.gaze;
         presenceRetryAt = null;
         fault = null;
         setFault();

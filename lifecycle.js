@@ -119,6 +119,7 @@ const Lifecycle = (() => {
     let nearDone = false;
     let nearTry = -Infinity;
     let seenAt = null;
+    let lookAt = null;
     let noted = null;
     let pendingKey = null;
     let ghostAt = null;
@@ -221,7 +222,7 @@ const Lifecycle = (() => {
           acts.push('press:time');
         }
       }
-      const fresh = seenAt !== null && t - seenAt <= o.nearSeenMs;
+      const fresh = lookAt !== null && t - lookAt <= o.nearSeenMs;
       if (state === 'wait' && logged && pressedAt === null && near && fresh && !nearDone && !halted() && t - nearTry >= o.nearRetryMs) {
         pressedAt = t;
         nearTry = t;
@@ -234,10 +235,15 @@ const Lifecycle = (() => {
       if (typeof t === 'number' && isFinite(t)) seenAt = t;
     }
 
+    function look(t) {
+      if (typeof t === 'number' && isFinite(t)) lookAt = t;
+    }
+
     function lift(t) {
       const acts = [];
       near = true;
       seen(t);
+      look(t);
       nearDone = state === 'call';
       if (state === 'wait' && logged && pressedAt === null && !halted()) {
         pressedAt = t;
@@ -287,6 +293,7 @@ const Lifecycle = (() => {
       times: sched.mins,
       observe,
       seen,
+      look,
       lift,
       lower,
       tap,
@@ -772,6 +779,7 @@ const Lifecycle = (() => {
       hold: 'off:wait',
       presses: [],
       revives: [],
+      gaze: [],
       shots: [],
       presends: [],
       selfSkips: 0,
@@ -1577,6 +1585,7 @@ const Lifecycle = (() => {
             },
           },
           onSeen: () => machine.seen(now()),
+          onLook: () => machine.look(now()),
           onLift: () => apply(machine.lift(now())),
           onLower: () => apply(machine.lower(now())),
           onFiles: (from) => {
@@ -1594,6 +1603,7 @@ const Lifecycle = (() => {
           onRevive: (r) => push(rec.revives, Object.assign({ at: Date.now() }, r)),
         });
         rec.presence = 'on';
+        if (Array.isArray(presence.gaze)) rec.gaze = presence.gaze;
         presenceRetryAt = null;
         fault = null;
         setFault();

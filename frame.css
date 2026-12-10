@@ -64,27 +64,27 @@ html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-c
   max-width: none !important;
   height: auto !important;
   max-height: none !important;
-  gap: 12px !important;
-  padding: 12px !important;
+  gap: 8px !important;
+  padding: 8px !important;
   border-radius: 9999px !important;
 }
 html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] :is(button, [role="button"], [data-ipad-frame-allow]) {
-  width: 96px !important;
-  height: 96px !important;
-  min-width: 96px !important;
-  min-height: 96px !important;
+  width: 64px !important;
+  height: 64px !important;
+  min-width: 64px !important;
+  min-height: 64px !important;
   max-width: none !important;
   max-height: none !important;
-  flex: 0 0 96px !important;
+  flex: 0 0 64px !important;
   padding: 0 !important;
 }
 html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] :is(button, [role="button"], [data-ipad-frame-allow]) > span {
-  width: 60px !important;
-  height: 60px !important;
-  min-width: 60px !important;
-  min-height: 60px !important;
-  margin: 6px !important;
-  flex: 0 0 60px !important;
+  width: 40px !important;
+  height: 40px !important;
+  min-width: 40px !important;
+  min-height: 40px !important;
+  margin: 4px !important;
+  flex: 0 0 40px !important;
 }
 html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] :is(button, [role="button"], [data-ipad-frame-allow]) svg {
   width: 100% !important;

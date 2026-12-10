@@ -59,3 +59,34 @@ html[data-ipad-frame-call] [data-ipad-frame-allow] {
   visibility: visible !important;
   pointer-events: auto !important;
 }
+html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] > [role="group"] {
+  width: auto !important;
+  max-width: none !important;
+  height: auto !important;
+  max-height: none !important;
+  gap: 12px !important;
+  padding: 12px !important;
+  border-radius: 9999px !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] :is(button, [role="button"], [data-ipad-frame-allow]) {
+  width: 96px !important;
+  height: 96px !important;
+  min-width: 96px !important;
+  min-height: 96px !important;
+  max-width: none !important;
+  max-height: none !important;
+  flex: 0 0 96px !important;
+  padding: 0 !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] :is(button, [role="button"], [data-ipad-frame-allow]) > span {
+  width: 60px !important;
+  height: 60px !important;
+  min-width: 60px !important;
+  min-height: 60px !important;
+  margin: 6px !important;
+  flex: 0 0 60px !important;
+}
+html[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid="voice-video-controls"] :is(button, [role="button"], [data-ipad-frame-allow]) svg {
+  width: 100% !important;
+  height: 100% !important;
+}

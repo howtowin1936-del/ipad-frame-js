@@ -1567,13 +1567,13 @@ const Lifecycle = (() => {
     function watchVideo(v) {
       if (watchedVideos.has(v) || typeof v.addEventListener !== 'function') return;
       watchedVideos.add(v);
-      for (const type of ['emptied', 'abort', 'pause']) v.addEventListener(type, watchStale);
+      for (const type of ['emptied', 'abort', 'pause']) v.addEventListener(type, observePage);
       const r = typeof v.getRootNode === 'function' ? v.getRootNode() : null;
       if (!r || r === doc || !r.host || watchedRoots.has(r)) return;
       watchedRoots.add(r);
       try {
         new g.MutationObserver((ms) => {
-          if ((ms || []).some((m) => [...(m.addedNodes || []), ...(m.removedNodes || [])].some(hasVideo))) watchStale();
+          if ((ms || []).some((m) => [...(m.addedNodes || []), ...(m.removedNodes || [])].some(hasVideo))) observePage();
         }).observe(r, { childList: true, subtree: true });
       } catch (e) {
         err('observer', e);

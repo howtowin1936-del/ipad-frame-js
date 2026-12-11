@@ -27,9 +27,8 @@ const Lifecycle = (() => {
   const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
   const SELF_MS = 5000;
   const SELF_WAIT_MS = 1000;
-  const STALE_GONE_MS = 960000;
-  const STALE_MAX = 5;
-  const STALE_GAP_MS = 300000;
+  const STALE_GONE_MS = 60000;
+  const STALE_GAPS_MS = Object.freeze([120000, 240000, 480000, 600000]);
   const RELOAD_VIA_APP = true;
   const RELOAD_ACK_MS = 3000;
   const RELOAD_KEY = 'ipad-frame-js:reload';
@@ -38,11 +37,12 @@ const Lifecycle = (() => {
   const RELOAD_COUNTS = Object.freeze({ stale: 1, nocurtain: 0 });
   const TAP_MARK_MS = 30000;
   const BLANK_MS = 15000;
-  const BLANK_TAP_MS = 5000;
-  const BLANK_TAP_GAP_MS = 5000;
+  const BLANK_FAST_MS = 5000;
   const WHITE_EVERY_MS = 5000;
   const WHITE_GAP_MS = 180000;
   const WHITE_MAX_MS = 3600000;
+  const WHITE_LATE_GAP_MS = 600000;
+  const WHITE_FLOOR_MS = 40000;
   const MISS_MAX = 2;
   const MISS_KEY = 'ipad-frame-js:misses';
   const PRESEND_DEFAULTS = Object.freeze({
@@ -258,6 +258,10 @@ const Lifecycle = (() => {
       return curtainActs([]);
     }
 
+    function nearBusy(t) {
+      return near || (seenAt !== null && typeof t === 'number' && t - seenAt <= o.nearSeenMs);
+    }
+
     function tap(t) {
       const acts = [];
       if (typeof t === 'number' && isFinite(t) && state === 'wait' && logged && pressedAt === null && curtain === true) {
@@ -296,6 +300,7 @@ const Lifecycle = (() => {
       look,
       lift,
       lower,
+      nearBusy,
       tap,
       holdCurtain,
       pressed,
@@ -347,7 +352,8 @@ const Lifecycle = (() => {
   }
 
   function createBlank(opts) {
-    const o = Object.assign({ n: 0, since: null, last: null, ms: BLANK_MS, gapMs: WHITE_GAP_MS, tapMs: BLANK_TAP_MS, tapGapMs: BLANK_TAP_GAP_MS, maxMs: WHITE_MAX_MS, holeMs: 3000 }, opts || {});
+    const o = Object.assign({ n: 0, since: null, last: null, ms: BLANK_MS, fastMs: BLANK_FAST_MS, gapMs: WHITE_GAP_MS, lateGapMs: WHITE_LATE_GAP_MS,
+      floorMs: WHITE_FLOOR_MS, maxMs: WHITE_MAX_MS, holeMs: 3000 }, opts || {});
     const num = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
     const carried = Number.isInteger(o.n) && o.n > 0 && num(o.since) !== null && num(o.last) !== null;
     let n = carried ? o.n : 0;
@@ -359,6 +365,7 @@ const Lifecycle = (() => {
     let shown = false;
     let stopped = false;
     let undo = null;
+    let soon = false;
     function observe(t, v) {
       const p = v || {};
       const hole = prev !== null && t - prev > o.holeMs;
@@ -371,6 +378,7 @@ const Lifecycle = (() => {
         since = null;
         last = null;
         undo = null;
+        soon = false;
       }
       if (shown) return null;
       if (!p.visible || p.login) {
@@ -380,16 +388,14 @@ const Lifecycle = (() => {
       }
       if (from === null || hole) from = t;
       if (since !== null && t - since >= o.maxMs) stopped = true;
-      const ms = p.fast ? o.tapMs : o.ms;
-      const gapMs = p.fast ? o.tapGapMs : o.gapMs;
-      if (t - from < ms) return null;
+      if (t - from < (p.fast && n === 0 ? o.fastMs : o.ms)) return null;
       white = true;
       if (since === null) since = t;
-      if (stopped) return null;
-      if (n > 0 && t - last < gapMs) return null;
-      undo = { n, last };
+      if (n > 0 && t - last < (stopped ? o.lateGapMs : soon ? o.floorMs : o.gapMs)) return null;
+      undo = { n, last, soon };
       n += 1;
       last = t;
+      soon = false;
       return 'reload';
     }
     function tap(t) {
@@ -397,9 +403,14 @@ const Lifecycle = (() => {
       if (!white) return 'not-white';
       if (since !== null && t - since >= o.maxMs) stopped = true;
       if (stopped) return 'stopped';
-      undo = { n, last };
+      if (n > 0 && t - last < o.floorMs) {
+        soon = true;
+        return 'gap';
+      }
+      undo = { n, last, soon };
       n += 1;
       last = t;
+      soon = false;
       return 'reload';
     }
     return {
@@ -410,6 +421,7 @@ const Lifecycle = (() => {
         if (undo) {
           n = undo.n;
           last = undo.last;
+          soon = undo.soon;
           undo = null;
         }
         from = null;
@@ -475,9 +487,10 @@ const Lifecycle = (() => {
   }
 
   function createStale(opts) {
-    const o = Object.assign({ n: 0, gapUntil: null, goneMs: STALE_GONE_MS, max: STALE_MAX, holeMs: 3000 }, opts || {});
+    const o = Object.assign({ n: 0, goneMs: STALE_GONE_MS, holeMs: 3000, lastAsk: null, gaps: STALE_GAPS_MS }, opts || {});
     let n = Number.isInteger(o.n) && o.n >= 0 ? o.n : 0;
-    let gapUntil = typeof o.gapUntil === 'number' && isFinite(o.gapUntil) ? o.gapUntil : null;
+    let lastAsk = typeof o.lastAsk === 'number' && isFinite(o.lastAsk) ? o.lastAsk : null;
+    let askUndo = null;
     let seen = false;
     let goneSince = null;
     let firstGone = null;
@@ -496,7 +509,10 @@ const Lifecycle = (() => {
         return null;
       }
       if (s.present > 0) {
-        if (s.playing > 0) seen = true;
+        if (s.playing > 0) {
+          seen = true;
+          if (p.curtain) n = 0;
+        }
         goneSince = null;
         firstGone = null;
         stopped = false;
@@ -505,12 +521,11 @@ const Lifecycle = (() => {
       if (!seen) return null;
       if (firstGone === null) firstGone = t;
       if (goneSince === null || hole) goneSince = t;
-      if (t - goneSince < o.goneMs || !p.curtain || p.pressing || late || asked) return null;
-      if (n >= o.max) {
-        stopped = true;
-        return null;
-      }
-      if (gapUntil !== null && t < gapUntil) return null;
+      if (t - goneSince < o.goneMs || !p.curtain || p.pressing || p.near || late || asked) return null;
+      if (n >= o.gaps.length) stopped = true;
+      if (lastAsk !== null && t - lastAsk < o.gaps[Math.min(n, o.gaps.length - 1)]) return null;
+      askUndo = { at: lastAsk };
+      lastAsk = t;
       asked = true;
       return 'reload';
     }
@@ -531,6 +546,10 @@ const Lifecycle = (() => {
       rearm() {
         asked = false;
         goneSince = null;
+        if (askUndo) {
+          lastAsk = askUndo.at;
+          askUndo = null;
+        }
       },
       get asked() {
         return asked;
@@ -899,9 +918,10 @@ const Lifecycle = (() => {
     };
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
-    const goneMs = typeof cfg.testStaleGoneMs === 'number' && isFinite(cfg.testStaleGoneMs) && cfg.testStaleGoneMs >= 1000 ? cfg.testStaleGoneMs : STALE_GONE_MS;
-    const stale = createStale({ n: note ? note.n : 0, gapUntil: note && note.n > 0 ? STALE_GAP_MS : null, goneMs });
     const pageTime = (wall) => Math.min(startedAt, startedAt - (wall0 - wall));
+    const goneMs = typeof cfg.testStaleGoneMs === 'number' && isFinite(cfg.testStaleGoneMs) && cfg.testStaleGoneMs >= 1000 ? cfg.testStaleGoneMs : STALE_GONE_MS;
+    const stale = createStale({ n: note ? note.n : 0, goneMs, lastAsk: note ? (note.at !== null ? pageTime(note.at) : startedAt) : null });
+    const staleBorn = !!note && note.why === 'stale';
     const blank = createBlank(note && note.why === 'nocurtain' && note.whiteN > 0 && note.whiteSince !== null && note.at !== null
       ? { n: note.whiteN, since: pageTime(note.whiteSince), last: pageTime(note.at) } : {});
     const wallOf = (t) => Math.round(Date.now() - (now() - t));
@@ -1471,18 +1491,19 @@ const Lifecycle = (() => {
         const wait = machine.state === 'wait';
         const videos = wait && visible ? waitVideos(doc, camera ? camera.video : null) : null;
         const t = now();
-        const d = stale.observe(t, { visible, wait, curtain: machine.curtain, pressing: machine.pressing, videos });
+        const d = stale.observe(t, { visible, wait, curtain: machine.curtain, pressing: machine.pressing, near: machine.nearBusy(t), videos });
         if (d === 'reload') {
           const goneAt = Math.round(Date.now() - (t - stale.firstGone));
           const asked = ask('stale', { goneAt }, () => {
-            const ok = stale.asked && doc.visibilityState !== 'hidden' && machine.state === 'wait' && machine.curtain && !machine.pressing;
+            const ok = stale.asked && doc.visibilityState !== 'hidden' && machine.state === 'wait' && machine.curtain && !machine.pressing &&
+              !machine.nearBusy(now());
             if (!ok) stale.rearm();
             return ok;
           });
           if (!asked) stale.rearm();
         }
         const login = visible && !blank.shown && loginVisible(doc, g);
-        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast: machine.tapPending });
+        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast: machine.tapPending || staleBorn });
         if (blank.white && (whiteSent === null || t - whiteSent >= WHITE_EVERY_MS)) {
           const h = g.webkit && g.webkit.messageHandlers ? g.webkit.messageHandlers.frameState : null;
           if (h && typeof h.postMessage === 'function') {

@@ -2509,7 +2509,7 @@ const Lifecycle = (() => {
   const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
   const SELF_MS = 5000;
   const SELF_WAIT_MS = 1000;
-  const STALE_GONE_MS = 10000;
+  const STALE_GONE_MS = 5000;
   const STALE_GAPS_MS = Object.freeze([120000, 240000, 480000, 600000]);
   const RELOAD_VIA_APP = true;
   const RELOAD_ACK_MS = 3000;
@@ -2520,6 +2520,7 @@ const Lifecycle = (() => {
   const TAP_MARK_MS = 30000;
   const BLANK_MS = 15000;
   const BLANK_FAST_MS = 5000;
+  const WAKE_PAD_MS = 5;
   const WHITE_EVERY_MS = 5000;
   const WHITE_GAP_MS = 180000;
   const WHITE_MAX_MS = 3600000;
@@ -2610,6 +2611,7 @@ const Lifecycle = (() => {
     let misses = Number.isInteger(o.misses) && o.misses > 0 ? o.misses : 0;
     const halted = () => misses >= MISS_MAX;
     let tapUntil = typeof o.tapUntil === 'number' && isFinite(o.tapUntil) ? o.tapUntil : null;
+    let nearUntil = typeof o.nearUntil === 'number' && isFinite(o.nearUntil) ? o.nearUntil : null;
 
     function curtainActs(acts) {
       const want = state === 'wait' && (logged || pressedAt !== null || curtainHeld);
@@ -2656,6 +2658,7 @@ const Lifecycle = (() => {
         nearDone = true;
         misses = 0;
         tapUntil = null;
+        nearUntil = null;
         acts.push('call:start');
       } else if (state === 'call' && (!inCall || ghostLong)) {
         state = 'wait';
@@ -2678,6 +2681,13 @@ const Lifecycle = (() => {
       if (tapUntil !== null && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady) {
         pressedAt = t;
         acts.push('press:retap');
+      }
+      if (nearUntil !== null && !(typeof wall === 'number' && wall <= nearUntil)) nearUntil = null;
+      if (nearUntil !== null && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady && !halted() &&
+        seenAt !== null && t - seenAt <= o.nearSeenMs) {
+        pressedAt = t;
+        nearTry = t;
+        acts.push('press:renear');
       }
       if (openPending && !halted() && state === 'wait' && logged && !inCall && pressedAt === null && view.callReady) {
         if (due) pendingKey = key;
@@ -2756,6 +2766,7 @@ const Lifecycle = (() => {
     function pressed() {
       openPending = false;
       tapUntil = null;
+      nearUntil = null;
       if (pendingKey !== null) remember(pendingKey);
       pendingKey = null;
     }
@@ -2808,6 +2819,12 @@ const Lifecycle = (() => {
       },
       get tapUntil() {
         return tapUntil;
+      },
+      get nearPending() {
+        return nearUntil !== null;
+      },
+      get nearUntil() {
+        return nearUntil;
       },
       get openPending() {
         return openPending;
@@ -2898,6 +2915,9 @@ const Lifecycle = (() => {
     return {
       observe,
       tap,
+      due(fast) {
+        return shown || white || from === null ? null : from + (fast && n === 0 ? o.fastMs : o.ms);
+      },
       rearm() {
         if (shown) return;
         if (undo) {
@@ -3048,6 +3068,9 @@ const Lifecycle = (() => {
       get goneSince() {
         return goneSince;
       },
+      get due() {
+        return seen && goneSince !== null && !asked ? goneSince + o.goneMs : null;
+      },
       get firstGone() {
         return firstGone;
       },
@@ -3136,7 +3159,7 @@ const Lifecycle = (() => {
     if (!d || typeof d !== 'object' || typeof d.why !== 'string') return null;
     const num = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
     return {
-      why: d.why, n: Number.isInteger(d.n) && d.n >= 0 ? d.n : 0, goneAt: num(d.goneAt), at: num(d.at), tapAt: num(d.tapAt),
+      why: d.why, n: Number.isInteger(d.n) && d.n >= 0 ? d.n : 0, goneAt: num(d.goneAt), at: num(d.at), tapAt: num(d.tapAt), nearAt: num(d.nearAt),
       whiteN: Number.isInteger(d.whiteN) && d.whiteN > 0 ? d.whiteN : 0, whiteSince: num(d.whiteSince),
     };
   }
@@ -3339,42 +3362,8 @@ const Lifecycle = (() => {
     const curtain = Curtain.create(doc, {
       onTap: () => {
         try {
-          if (machine.state === 'wait' && machine.curtain && !machine.pressing && stale.goneSince !== null &&
-            waitVideos(doc, camera ? camera.video : null).present === 0 && doc.visibilityState !== 'hidden') {
-            const tapNow = Date.now();
-            const inFlight = reloading && (reloading.result === null || reloading.result === 'self');
-            if (!inFlight) push(rec.presses, { at: tapNow, why: 'tap-stale', result: 'reload' });
-            const stillTap = () => machine.state === 'wait' && !machine.pressing && doc.visibilityState !== 'hidden';
-            const onTapDone = (res) => {
-              if (res === 'held' || res === 'error') releaseHoldCurtain();
-            };
-            const asked = ask('nowin', { tapAt: tapNow }, stillTap, onTapDone);
-            if (asked) {
-              if (reloading && reloading.result !== 'error') {
-                const held = machine.holdCurtain(true);
-                if (held.length) apply(held);
-              }
-            } else if (reloading && reloading.result === null) {
-              const held = machine.holdCurtain(true);
-              if (held.length) apply(held);
-              try {
-                const s = sessionOf(g);
-                const cur = s ? JSON.parse(s.getItem(RELOAD_KEY) || 'null') : null;
-                if (s && cur && typeof cur === 'object') s.setItem(RELOAD_KEY, JSON.stringify(Object.assign(cur, { tapAt: tapNow })));
-              } catch (_) {}
-              onReloadDone((res) => {
-                if (res === 'held' || res === 'error') {
-                  if (stillTap() && ask('nowin', { tapAt: tapNow }, stillTap, onTapDone)) {
-                    if (reloading && reloading.result !== 'error') {
-                      const h = machine.holdCurtain(true);
-                      if (h.length) apply(h);
-                    }
-                  } else {
-                    releaseHoldCurtain();
-                  }
-                }
-              });
-            }
+          if (!machine.pressing && deadPage()) {
+            apply(reloadDead('tap', { tapAt: Date.now() }));
             return;
           }
           apply(machine.tap(now()));
@@ -3398,6 +3387,8 @@ const Lifecycle = (() => {
       locked, bootUntil: bootLeft === null ? null : startedAt + bootLeft, fired: sessionFired(g),
       misses: sessionMisses(g), tapUntil: tapAt === null ? null : tapAt + TAP_MARK_MS,
     };
+    const nearAt = tapOf(note ? note.nearAt : null);
+    if (nearAt !== null) mo.nearUntil = nearAt + TAP_MARK_MS;
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
     const pageTime = (wall) => Math.min(startedAt, startedAt - (wall0 - wall));
@@ -3442,7 +3433,8 @@ const Lifecycle = (() => {
       if (reloading && (reloading.result === null || reloading.result === 'self')) return false;
       const n = Object.prototype.hasOwnProperty.call(RELOAD_COUNTS, why) ? stale.n + RELOAD_COUNTS[why] : 0;
       const tap = extra && typeof extra.tapAt === 'number' ? extra.tapAt : machine.tapPending ? machine.tapUntil - TAP_MARK_MS : undefined;
-      const sent = Object.assign({}, extra || {}, { n }, tap === undefined ? {} : { tapAt: tap });
+      const nearAt = extra && typeof extra.nearAt === 'number' ? extra.nearAt : machine.nearPending ? machine.nearUntil - TAP_MARK_MS : undefined;
+      const sent = Object.assign({}, extra || {}, { n }, tap === undefined ? {} : { tapAt: tap }, nearAt === undefined ? {} : { nearAt });
       const waiters = onDone ? [onDone] : [];
       reloadWaiters = waiters;
       reloading = reloadPage(g, why, sent, still, RELOAD_VIA_APP, (res) => {
@@ -3471,6 +3463,42 @@ const Lifecycle = (() => {
       if (acts.length) apply(acts);
       postCover('clear');
     };
+    function deadPage() {
+      return machine.state === 'wait' && machine.curtain && stale.goneSince !== null &&
+        waitVideos(doc, camera ? camera.video : null).present === 0 && doc.visibilityState !== 'hidden';
+    }
+    function reloadDead(why, mark) {
+      const acts = [];
+      const inFlight = reloading && (reloading.result === null || reloading.result === 'self');
+      if (!inFlight) push(rec.presses, { at: Date.now(), why: why + '-stale', result: 'reload' });
+      const still = () => machine.state === 'wait' && !machine.pressing && doc.visibilityState !== 'hidden';
+      const onDone = (res) => {
+        if (res === 'held' || res === 'error') releaseHoldCurtain();
+      };
+      if (ask('nowin', mark, still, onDone)) {
+        if (reloading && reloading.result !== 'error') acts.push(...machine.holdCurtain(true));
+      } else if (reloading && (reloading.result === null || reloading.result === 'self')) {
+        acts.push(...machine.holdCurtain(true));
+        try {
+          const s = sessionOf(g);
+          const cur = s ? JSON.parse(s.getItem(RELOAD_KEY) || 'null') : null;
+          if (s && cur && typeof cur === 'object') s.setItem(RELOAD_KEY, JSON.stringify(Object.assign(cur, mark)));
+        } catch (_) {}
+        onReloadDone((res) => {
+          if (res === 'held' || res === 'error') {
+            if (still() && ask('nowin', mark, still, onDone)) {
+              if (reloading && reloading.result !== 'error') {
+                const h = machine.holdCurtain(true);
+                if (h.length) apply(h);
+              }
+            } else {
+              releaseHoldCurtain();
+            }
+          }
+        });
+      }
+      return acts;
+    }
     function stillWhite() {
       const ok = !blank.shown && !machine.curtain && machine.state !== 'call' && doc.visibilityState !== 'hidden' && !loginVisible(doc, g);
       if (!ok) blank.rearm();
@@ -3846,7 +3874,9 @@ const Lifecycle = (() => {
             openPressWaiting = false;
             allowScene(activeCall);
           }
-        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap' || a === 'press:retap') {
+        } else if ((a === 'press:near' || a === 'press:renear') && deadPage()) {
+          return [...machine.pressFailed(now()), ...reloadDead(a.slice(6), a === 'press:near' ? { nearAt: Date.now() } : {})];
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap' || a === 'press:retap' || a === 'press:renear') {
           lock.hold(true);
           postCover('press');
           voiceBeforeCall = false;
@@ -3872,7 +3902,8 @@ const Lifecycle = (() => {
             const onLateDone = (res) => {
               if (res === 'held' || res === 'error') releaseHoldCurtain();
             };
-            const asked = ask('nowin', lastPress === 'tap' ? { tapAt: Date.now() } : null, () =>
+            const mark = lastPress === 'tap' ? { tapAt: Date.now() } : lastPress === 'near' ? { nearAt: Date.now() } : null;
+            const asked = ask('nowin', mark, () =>
               machine.state === 'wait' && !(machine.pressing && lastPress === 'tap') && doc.visibilityState !== 'hidden', onLateDone);
             if (asked) {
               if (reloading && reloading.result !== 'error') return machine.holdCurtain(true);
@@ -3951,13 +3982,13 @@ const Lifecycle = (() => {
         return;
       }
       if (!presenceLate) return;
-      if (now() >= presenceDeadline ||
+      if (now() >= presenceDeadline || machine.nearPending ||
           (!machine.openPending && !openPressWaiting && boot.callButtonReadyMs !== undefined)) startPresence();
     }
 
     function observePage() {
       try {
-        const v = view(machine.openPending || machine.tapPending || boot.callButtonReadyMs === undefined);
+        const v = view(machine.openPending || machine.tapPending || machine.nearPending || boot.callButtonReadyMs === undefined);
         if (doc.visibilityState === 'hidden') v.callReady = false;
         apply(machine.observe(now(), Date.now(), v));
       } catch (e) {
@@ -3965,6 +3996,13 @@ const Lifecycle = (() => {
       }
       watchStale();
       if (activeCall) checkMic(activeCall);
+    }
+
+    const woke = { stale: null, blank: null };
+    function wakeAt(kind, at) {
+      if (at === null || at === woke[kind] || !(at > now())) return;
+      woke[kind] = at;
+      g.setTimeout(tick, at - now() + WAKE_PAD_MS);
     }
 
     function watchStale() {
@@ -3985,7 +4023,8 @@ const Lifecycle = (() => {
           if (!asked) stale.rearm();
         }
         const login = visible && !blank.shown && loginVisible(doc, g);
-        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast: machine.tapPending || staleBorn });
+        const fast = machine.tapPending || machine.nearPending || staleBorn;
+        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast });
         if (blank.white && (whiteSent === null || t - whiteSent >= WHITE_EVERY_MS)) {
           const h = g.webkit && g.webkit.messageHandlers ? g.webkit.messageHandlers.frameState : null;
           if (h && typeof h.postMessage === 'function') {
@@ -4002,6 +4041,8 @@ const Lifecycle = (() => {
           const asked = ask('nocurtain', { whiteN: blank.n, whiteSince: wallOf(blank.since) }, stillWhite);
           if (!asked) blank.rearm();
         }
+        wakeAt('stale', stale.due);
+        wakeAt('blank', blank.due(fast));
         rec.stale.n = stale.n;
         rec.stale.seen = stale.seen;
         rec.stale.stopped = stale.stopped;

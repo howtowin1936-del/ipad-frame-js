@@ -2509,7 +2509,7 @@ const Lifecycle = (() => {
   const textFor = (word) => (typeof word === 'string' && Object.prototype.hasOwnProperty.call(TEXT, word) ? TEXT[word] : null);
   const SELF_MS = 5000;
   const SELF_WAIT_MS = 1000;
-  const STALE_GONE_MS = 60000;
+  const STALE_GONE_MS = 10000;
   const STALE_GAPS_MS = Object.freeze([120000, 240000, 480000, 600000]);
   const RELOAD_VIA_APP = true;
   const RELOAD_ACK_MS = 3000;

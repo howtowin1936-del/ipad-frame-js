@@ -28,13 +28,16 @@ const Lifecycle = (() => {
   const SELF_MS = 5000;
   const SELF_WAIT_MS = 1000;
   const STALE_GONE_MS = 5000;
+  const SWAP_MS = 5000;
+  const AFTERCALL_AWAY_MS = 60000;
+  const ZERO_MAX = 20;
   const STALE_GAPS_MS = Object.freeze([120000, 240000, 480000, 600000]);
   const RELOAD_VIA_APP = true;
   const RELOAD_ACK_MS = 3000;
   const RELOAD_KEY = 'ipad-frame-js:reload';
   const RELOAD_ACK = '__FRAME_RELOAD_ACK__';
   const TAP_RELOAD = '__FRAME_TAP_RELOAD__';
-  const RELOAD_COUNTS = Object.freeze({ stale: 1, nocurtain: 0 });
+  const RELOAD_COUNTS = Object.freeze({ stale: 1, nocurtain: 0, aftercall: 0 });
   const TAP_MARK_MS = 30000;
   const BLANK_MS = 15000;
   const BLANK_FAST_MS = 5000;
@@ -486,7 +489,7 @@ const Lifecycle = (() => {
   }
 
   const videoTimes = new WeakMap();
-  function waitVideos(doc, skip) {
+  function waitVideos(doc, skip, each) {
     let present = 0;
     let playing = 0;
     const walk = (root) => {
@@ -495,6 +498,7 @@ const Lifecycle = (() => {
         const a = typeof v.getAttribute === 'function' ? v.getAttribute('src') : null;
         if (String(a !== null && a !== undefined ? a : v.currentSrc || '').trim() === '') continue;
         present++;
+        if (each) each(v);
         const ct = typeof v.currentTime === 'number' && isFinite(v.currentTime) ? v.currentTime : null;
         const before = videoTimes.get(v);
         videoTimes.set(v, ct);
@@ -518,11 +522,31 @@ const Lifecycle = (() => {
     let late = false;
     let asked = false;
     let stopped = false;
+    let after = null;
 
     function observe(t, v) {
       const p = v || {};
       const hole = last !== null && t - last > o.holeMs;
       last = t;
+      if (gone(t, p, hole) === 'reload') return 'reload';
+      return afterCall(t, p, hole);
+    }
+
+    function afterCall(t, p, hole) {
+      if (after === null) return null;
+      if (!p.wait || !p.visible || !p.curtain || p.pressing || p.near || p.watch !== true || hole) {
+        after = t;
+        return null;
+      }
+      if (late || asked || goneSince !== null || t - after < AFTERCALL_AWAY_MS) return null;
+      if (lastAsk !== null && t - lastAsk < o.gaps[Math.min(n, o.gaps.length - 1)]) return null;
+      askUndo = { at: lastAsk };
+      lastAsk = t;
+      asked = true;
+      return 'aftercall';
+    }
+
+    function gone(t, p, hole) {
       const s = p.wait && p.visible ? p.videos : null;
       if (!s) {
         goneSince = null;
@@ -558,11 +582,15 @@ const Lifecycle = (() => {
       late = false;
       asked = false;
       stopped = false;
+      after = null;
     }
 
     return {
       observe,
       callStart,
+      callEnd(t) {
+        after = t;
+      },
       rearm() {
         asked = false;
         goneSince = null;
@@ -570,6 +598,7 @@ const Lifecycle = (() => {
           lastAsk = askUndo.at;
           askUndo = null;
         }
+        if (after !== null) after = last;
       },
       get asked() {
         return asked;
@@ -877,6 +906,7 @@ const Lifecycle = (() => {
     if (rec.kind !== 'muse') return rec;
 
     const root = doc.documentElement;
+    let curtainAt = null;
     const curtain = Curtain.create(doc, {
       onTap: () => {
         try {
@@ -921,6 +951,7 @@ const Lifecycle = (() => {
     let reloadWaiters = [];
     rec.reload = note;
     rec.stale = { n: stale.n, seen: false, stopped: false };
+    rec.zeros = [];
     rec.white = { on: blank.white, n: blank.n, since: blank.since === null ? null : wallOf(blank.since), stopped: false, sent: 0, login: false };
     rec.reloadAsk = null;
     rec.tapAt = tapAt;
@@ -982,7 +1013,12 @@ const Lifecycle = (() => {
       postCover('clear');
     };
     function deadPage() {
-      return machine.state === 'wait' && machine.curtain && stale.goneSince !== null &&
+      const gone = stale.goneSince;
+      const first = stale.firstGone;
+      const due = stale.due;
+      const swap = gone !== null && first !== null && curtainAt !== null && first >= curtainAt && gone - curtainAt < SWAP_MS &&
+        due !== null && now() < due;
+      return machine.state === 'wait' && machine.curtain && gone !== null && !swap &&
         waitVideos(doc, camera ? camera.video : null).present === 0 && doc.visibilityState !== 'hidden';
     }
     function reloadDead(why, mark) {
@@ -1381,6 +1417,7 @@ const Lifecycle = (() => {
     function apply(acts) {
       drain(acts, (a) => {
         if (a === 'curtain:show') {
+          if (!curtain.shown) curtainAt = now();
           curtain.show();
           markBoot('curtainDownMs');
         } else if (a === 'curtain:hide') {
@@ -1480,6 +1517,7 @@ const Lifecycle = (() => {
           listen = null;
           holdEnd();
           reviveCamera('wait');
+          stale.callEnd(now());
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -1523,18 +1561,50 @@ const Lifecycle = (() => {
       g.setTimeout(tick, at - now() + WAKE_PAD_MS);
     }
 
+    const watchedVideos = new WeakSet();
+    const watchedRoots = new WeakSet();
+    const hasVideo = (n) => !!n && (n.nodeName === 'VIDEO' || (typeof n.querySelector === 'function' && !!n.querySelector('video')));
+    function watchVideo(v) {
+      if (watchedVideos.has(v) || typeof v.addEventListener !== 'function') return;
+      watchedVideos.add(v);
+      for (const type of ['emptied', 'abort', 'pause']) v.addEventListener(type, watchStale);
+      const r = typeof v.getRootNode === 'function' ? v.getRootNode() : null;
+      if (!r || r === doc || !r.host || watchedRoots.has(r)) return;
+      watchedRoots.add(r);
+      try {
+        new g.MutationObserver((ms) => {
+          if ((ms || []).some((m) => [...(m.addedNodes || []), ...(m.removedNodes || [])].some(hasVideo))) watchStale();
+        }).observe(r, { childList: true, subtree: true });
+      } catch (e) {
+        err('observer', e);
+      }
+    }
+    let zero = null;
+    let zeroFrom = null;
     function watchStale() {
       try {
         const visible = doc.visibilityState !== 'hidden';
         const wait = machine.state === 'wait';
-        const videos = wait && visible ? waitVideos(doc, camera ? camera.video : null) : null;
+        const videos = wait && visible ? waitVideos(doc, camera ? camera.video : null, watchVideo) : null;
         const t = now();
-        const d = stale.observe(t, { visible, wait, curtain: machine.curtain, pressing: machine.pressing, near: machine.nearBusy(t), videos });
-        if (d === 'reload') {
-          const goneAt = Math.round(Date.now() - (t - stale.firstGone));
-          const asked = ask('stale', { goneAt }, () => {
+        const d = stale.observe(t, { visible, wait, curtain: machine.curtain, pressing: machine.pressing, near: machine.nearBusy(t), watch: rec.presence === 'on' && !stalled, videos });
+        const fg = stale.firstGone;
+        if (zero === null && fg !== null && !machine.pressing) {
+          zero = { at: wallOf(fg), from: machine.curtain && curtainAt !== null ? Math.round(fg - curtainAt) : null, ms: null, end: null };
+          zeroFrom = fg;
+          rec.zeros.push(zero);
+          if (rec.zeros.length > ZERO_MAX) rec.zeros.shift();
+        } else if (zero !== null && fg === null) {
+          const back = !!videos && videos.present > 0;
+          zero.end = back ? 'back' : 'call';
+          if (back) zero.ms = Math.round(t - zeroFrom);
+          zero = null;
+        }
+        if (d === 'reload' || d === 'aftercall') {
+          const mark = d === 'reload' ? { goneAt: Math.round(Date.now() - (t - stale.firstGone)) } : {};
+          const asked = ask(d === 'reload' ? 'stale' : 'aftercall', mark, () => {
             const ok = stale.asked && doc.visibilityState !== 'hidden' && machine.state === 'wait' && machine.curtain && !machine.pressing &&
-              !machine.nearBusy(now());
+              !machine.nearBusy(now()) && (d === 'reload' || (rec.presence === 'on' && !stalled));
             if (!ok) stale.rearm();
             return ok;
           });

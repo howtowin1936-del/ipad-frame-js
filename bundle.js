@@ -2480,6 +2480,184 @@ const Heartbeat = (() => {
 
   return { DEFAULTS, target, start };
 })();
+const Remind = (() => {
+  'use strict';
+  const LOG = '[role="log"][aria-label="チャットメッセージ"]';
+  const BUBBLE = '[data-message-id][data-message-role]';
+  const KEY = 'ipad-frame-js:remind';
+  const DEFAULTS = Object.freeze({
+    cue: 'お話の時間',
+    graceMs: 60000,
+    replyMs: 60000,
+    settleMs: 30000,
+    keep: 200,
+    saveMs: 10000,
+  });
+
+  const clean = (text) => String(text == null ? '' : text).normalize('NFKC').replace(/\s+/g, '');
+  const num = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
+
+  function createMachine(opts) {
+    const o = Object.assign({}, DEFAULTS, opts || {});
+    const cue = clean(o.cue);
+    const store = o.store || null;
+    const seen = [];
+    const seenSet = new Set();
+    const open = new Map();
+    let cand = null;
+    let userAt = null;
+    let lastAt = null;
+    let based = false;
+    let needBase = true;
+    let dirty = false;
+    let savedAt = null;
+
+    function see(id) {
+      if (seenSet.has(id)) return;
+      seenSet.add(id);
+      seen.push(id);
+      dirty = true;
+      while (seen.length > o.keep) seenSet.delete(seen.shift());
+    }
+
+    if (store) {
+      try {
+        const s = JSON.parse(store.load() || 'null');
+        if (s && Array.isArray(s.ids)) {
+          for (const id of s.ids) if (typeof id === 'string' && id) see(id);
+          userAt = num(s.userAt);
+          lastAt = num(s.at);
+          if (s.cand && typeof s.cand.id === 'string' && s.cand.id && num(s.cand.at) !== null) cand = { id: s.cand.id, at: s.cand.at };
+          based = true;
+          needBase = false;
+        }
+      } catch (e) {
+      }
+      dirty = false;
+    }
+
+    const textOf = (b) => (typeof b.text === 'function' ? b.text() : b.text);
+
+    function judge(items, anchor, wall) {
+      for (let i = 0; i < items.length; i++) {
+        const b = items[i];
+        if (seenSet.has(b.id) || (cand && cand.id === b.id)) continue;
+        if (i < anchor && !open.has(b.id)) {
+          see(b.id);
+          continue;
+        }
+        if (b.role === 'user') {
+          see(b.id);
+          userAt = wall;
+          continue;
+        }
+        if (b.role !== 'assistant') {
+          see(b.id);
+          continue;
+        }
+        const first = open.has(b.id) ? open.get(b.id) : wall;
+        if (userAt !== null && first >= userAt && first - userAt <= o.replyMs) {
+          open.delete(b.id);
+          see(b.id);
+        } else if (clean(textOf(b)).includes(cue)) {
+          open.delete(b.id);
+          if (cand) see(cand.id);
+          cand = { id: b.id, at: wall };
+          dirty = true;
+        } else if (wall - first >= o.settleMs) {
+          open.delete(b.id);
+          see(b.id);
+        } else {
+          open.set(b.id, first);
+        }
+      }
+    }
+
+    function scan(wall, list) {
+      if (num(wall) === null) return keys();
+      const items = (Array.isArray(list) ? list : []).filter((b) => b && typeof b.id === 'string' && b.id !== '');
+      if (items.length) {
+        if (lastAt !== null && wall - lastAt > o.graceMs) needBase = true;
+        lastAt = wall;
+        let anchor = -1;
+        for (let i = 0; i < items.length; i++) if (seenSet.has(items[i].id)) anchor = i;
+        if (needBase || anchor < 0) {
+          for (const b of items) if (!(cand && cand.id === b.id)) see(b.id);
+          open.clear();
+          userAt = wall;
+          based = true;
+          needBase = false;
+          dirty = true;
+        } else {
+          judge(items, anchor, wall);
+        }
+      }
+      if (cand && !(wall - cand.at < o.graceMs)) {
+        see(cand.id);
+        cand = null;
+      }
+      if (store && based && (dirty || savedAt === null || wall - savedAt >= o.saveMs)) {
+        try {
+          store.save(JSON.stringify({ ids: seen, userAt, at: lastAt, cand }));
+          dirty = false;
+          savedAt = wall;
+        } catch (e) {
+        }
+      }
+      return keys();
+    }
+
+    function keys() {
+      return cand ? ['remind ' + cand.id] : [];
+    }
+
+    return { scan };
+  }
+
+  function create(doc, g, opts) {
+    let s = null;
+    try {
+      s = (g && g.sessionStorage) || null;
+    } catch (e) {
+      s = null;
+    }
+    const store = s ? { load: () => s.getItem(KEY), save: (v) => s.setItem(KEY, v) } : null;
+    const o = opts || {};
+    let m = null;
+    let lastErr = null;
+    const fail = (e) => {
+      const t = String((e && e.message) || e);
+      if (t !== lastErr && typeof o.onError === 'function') o.onError(e);
+      lastErr = t;
+      return [];
+    };
+    try {
+      m = createMachine(Object.assign({}, o, { store }));
+    } catch (e) {
+      fail(e);
+    }
+    return {
+      scan(wall) {
+        if (!m) return [];
+        try {
+          const log = doc && typeof doc.querySelector === 'function' ? doc.querySelector(LOG) : null;
+          const list = log
+            ? Array.from(log.querySelectorAll(BUBBLE), (el) => ({
+              id: el.getAttribute('data-message-id'),
+              role: el.getAttribute('data-message-role'),
+              text: () => el.textContent,
+            }))
+            : [];
+          return m.scan(wall, list);
+        } catch (e) {
+          return fail(e);
+        }
+      },
+    };
+  }
+
+  return { LOG, BUBBLE, clean, createMachine, create };
+})();
 
 const Lifecycle = (() => {
   'use strict';
@@ -2676,7 +2854,10 @@ const Lifecycle = (() => {
         misses++;
         acts.push('press:late');
       }
-      const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
+      const tkey = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
+      const rkey = view && Array.isArray(view.remind) ? view.remind.find((k) => typeof k === 'string' && !fired.has(k)) : undefined;
+      const key = (tkey === null || fired.has(tkey)) && rkey !== undefined ? rkey : tkey;
+      const kind = key === tkey ? 'time' : 'remind';
       const due = key !== null && !fired.has(key);
       if (openPending && openUntil !== null && !(typeof wall === 'number' && wall < openUntil)) openPending = false;
       if (openPending && quiet(t)) openPending = false;
@@ -2699,22 +2880,22 @@ const Lifecycle = (() => {
       } else if (due) {
         if (state === 'call') {
           remember(key);
-          acts.push('skip:time:in-call');
+          acts.push('skip:' + kind + ':in-call');
         } else if (!logged || pressedAt !== null || inCall) {
           const why = !logged ? 'logged-out' : pressedAt !== null ? 'pressing' : 'ghost';
           if (noted !== key + ' ' + why) {
             noted = key + ' ' + why;
-            acts.push('skip:time:' + why);
+            acts.push('skip:' + kind + ':' + why);
           }
         } else if (halted()) {
           if (noted !== key + ' halted') {
             noted = key + ' halted';
-            acts.push('skip:time:halted');
+            acts.push('skip:' + kind + ':halted');
           }
         } else {
           pendingKey = key;
           pressedAt = t;
-          acts.push('press:time');
+          acts.push('press:' + kind);
         }
       }
       const fresh = lookAt !== null && t - lookAt <= o.nearSeenMs;
@@ -3421,6 +3602,7 @@ const Lifecycle = (() => {
     if (nearAt !== null) mo.nearUntil = nearAt + TAP_MARK_MS;
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
+    const remind = typeof Remind === 'object' && Remind ? Remind.create(doc, g, { graceMs: machine.options.graceMs, onError: (e) => err('remind', e) }) : null;
     const pageTime = (wall) => Math.min(startedAt, startedAt - (wall0 - wall));
     const goneMs = typeof cfg.testStaleGoneMs === 'number' && isFinite(cfg.testStaleGoneMs) && cfg.testStaleGoneMs >= 1000 ? cfg.testStaleGoneMs : STALE_GONE_MS;
     const stale = createStale({ n: note ? note.n : 0, goneMs, lastAsk: note ? (note.at !== null ? pageTime(note.at) : startedAt) : null });
@@ -3913,7 +4095,7 @@ const Lifecycle = (() => {
           }
         } else if ((a === 'press:near' || a === 'press:renear') && deadPage()) {
           return [...machine.pressFailed(now()), ...reloadDead(a.slice(6), a === 'press:near' ? { nearAt: Date.now() } : {})];
-        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap' || a === 'press:retap' || a === 'press:renear') {
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:remind' || a === 'press:tap' || a === 'press:retap' || a === 'press:renear') {
           lock.hold(true);
           postCover('press');
           voiceBeforeCall = false;
@@ -4028,6 +4210,7 @@ const Lifecycle = (() => {
       try {
         const v = view(machine.openPending || machine.tapPending || machine.nearPending || boot.callButtonReadyMs === undefined);
         if (doc.visibilityState === 'hidden') v.callReady = false;
+        if (remind) v.remind = remind.scan(Date.now());
         apply(machine.observe(now(), Date.now(), v));
       } catch (e) {
         err('tick', e);

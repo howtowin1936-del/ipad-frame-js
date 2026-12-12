@@ -194,7 +194,10 @@ const Lifecycle = (() => {
         misses++;
         acts.push('press:late');
       }
-      const key = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
+      const tkey = typeof wall === 'number' && isFinite(wall) ? dueKey(wall, sched.mins, o.graceMs) : null;
+      const rkey = view && Array.isArray(view.remind) ? view.remind.find((k) => typeof k === 'string' && !fired.has(k)) : undefined;
+      const key = (tkey === null || fired.has(tkey)) && rkey !== undefined ? rkey : tkey;
+      const kind = key === tkey ? 'time' : 'remind';
       const due = key !== null && !fired.has(key);
       if (openPending && openUntil !== null && !(typeof wall === 'number' && wall < openUntil)) openPending = false;
       if (openPending && quiet(t)) openPending = false;
@@ -217,22 +220,22 @@ const Lifecycle = (() => {
       } else if (due) {
         if (state === 'call') {
           remember(key);
-          acts.push('skip:time:in-call');
+          acts.push('skip:' + kind + ':in-call');
         } else if (!logged || pressedAt !== null || inCall) {
           const why = !logged ? 'logged-out' : pressedAt !== null ? 'pressing' : 'ghost';
           if (noted !== key + ' ' + why) {
             noted = key + ' ' + why;
-            acts.push('skip:time:' + why);
+            acts.push('skip:' + kind + ':' + why);
           }
         } else if (halted()) {
           if (noted !== key + ' halted') {
             noted = key + ' halted';
-            acts.push('skip:time:halted');
+            acts.push('skip:' + kind + ':halted');
           }
         } else {
           pendingKey = key;
           pressedAt = t;
-          acts.push('press:time');
+          acts.push('press:' + kind);
         }
       }
       const fresh = lookAt !== null && t - lookAt <= o.nearSeenMs;
@@ -939,6 +942,7 @@ const Lifecycle = (() => {
     if (nearAt !== null) mo.nearUntil = nearAt + TAP_MARK_MS;
     if (typeof cfg.ghostMs === 'number' && isFinite(cfg.ghostMs) && cfg.ghostMs >= 1000) mo.ghostMs = cfg.ghostMs;
     const machine = createMachine(mo);
+    const remind = typeof Remind === 'object' && Remind ? Remind.create(doc, g, { graceMs: machine.options.graceMs, onError: (e) => err('remind', e) }) : null;
     const pageTime = (wall) => Math.min(startedAt, startedAt - (wall0 - wall));
     const goneMs = typeof cfg.testStaleGoneMs === 'number' && isFinite(cfg.testStaleGoneMs) && cfg.testStaleGoneMs >= 1000 ? cfg.testStaleGoneMs : STALE_GONE_MS;
     const stale = createStale({ n: note ? note.n : 0, goneMs, lastAsk: note ? (note.at !== null ? pageTime(note.at) : startedAt) : null });
@@ -1431,7 +1435,7 @@ const Lifecycle = (() => {
           }
         } else if ((a === 'press:near' || a === 'press:renear') && deadPage()) {
           return [...machine.pressFailed(now()), ...reloadDead(a.slice(6), a === 'press:near' ? { nearAt: Date.now() } : {})];
-        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:tap' || a === 'press:retap' || a === 'press:renear') {
+        } else if (a === 'press:open' || a === 'press:near' || a === 'press:time' || a === 'press:remind' || a === 'press:tap' || a === 'press:retap' || a === 'press:renear') {
           lock.hold(true);
           postCover('press');
           voiceBeforeCall = false;
@@ -1546,6 +1550,7 @@ const Lifecycle = (() => {
       try {
         const v = view(machine.openPending || machine.tapPending || machine.nearPending || boot.callButtonReadyMs === undefined);
         if (doc.visibilityState === 'hidden') v.callReady = false;
+        if (remind) v.remind = remind.scan(Date.now());
         apply(machine.observe(now(), Date.now(), v));
       } catch (e) {
         err('tick', e);

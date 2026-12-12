@@ -2709,6 +2709,9 @@ const Lifecycle = (() => {
   const WHITE_FLOOR_MS = 40000;
   const MISS_MAX = 2;
   const MISS_KEY = 'ipad-frame-js:misses';
+  const HUMAN_KEY = 'ipad-frame-js:human';
+  const HUMAN_HOLD_MS = 10 * 60 * 1000;
+  const LOGIN_SEEN_MS = 60 * 60 * 1000;
   const PRESEND_DEFAULTS = Object.freeze({
     presendSampleMs: 200,
     presendMoveDiff: 8,
@@ -3726,15 +3729,50 @@ const Lifecycle = (() => {
       }
       return acts;
     }
+    const human = { human: null, login: null };
+    try {
+      const s = sessionOf(g);
+      const v = s ? JSON.parse(s.getItem(HUMAN_KEY) || 'null') : null;
+      if (v && typeof v === 'object') for (const k of ['human', 'login']) if (typeof v[k] === 'number' && isFinite(v[k])) human[k] = v[k];
+    } catch (_) {}
+    const keepHuman = () => {
+      try {
+        const s = sessionOf(g);
+        if (s) s.setItem(HUMAN_KEY, JSON.stringify(human));
+      } catch (_) {}
+    };
+    const within = (at, ms) => {
+      const d = at === null ? NaN : Date.now() - at;
+      return d >= 0 && d < ms;
+    };
+    const markHuman = (e) => {
+      if (!e || e.isTrusted !== true || !within(human.login, LOGIN_SEEN_MS)) return;
+      human.human = Date.now();
+      keepHuman();
+    };
+    if (typeof doc.addEventListener === 'function') {
+      for (const type of ['pointerdown', 'touchstart', 'keydown', 'input']) doc.addEventListener(type, markHuman, true);
+    }
+    function loginNow() {
+      if (loginVisible(doc, g)) {
+        const t = Date.now();
+        if (human.login === null || t - human.login >= 1000) {
+          human.login = t;
+          keepHuman();
+        }
+        return true;
+      }
+      return within(human.login, LOGIN_SEEN_MS) && within(human.human, HUMAN_HOLD_MS);
+    }
     function stillWhite() {
-      const ok = !blank.shown && !machine.curtain && machine.state !== 'call' && doc.visibilityState !== 'hidden' && !loginVisible(doc, g);
+      const ok = !blank.shown && !machine.curtain && machine.state !== 'call' && doc.visibilityState !== 'hidden' && !loginNow();
       if (!ok) blank.rearm();
       return ok;
     }
     g[TAP_RELOAD] = () => {
       if (doc.visibilityState === 'hidden') return 'hidden';
       if (machine.curtain || machine.state === 'call') return 'shown';
-      if (loginVisible(doc, g)) return 'login';
+      if (loginNow()) return 'login';
       if (reloading && (reloading.result === null || reloading.result === 'self')) return 'busy';
       const b = blank.tap(now());
       if (b !== 'reload') return b;
@@ -4284,7 +4322,7 @@ const Lifecycle = (() => {
           });
           if (!asked) stale.rearm();
         }
-        const login = visible && !blank.shown && loginVisible(doc, g);
+        const login = visible && !blank.shown && loginNow();
         const fast = machine.tapPending || machine.nearPending || staleBorn;
         const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast });
         if (blank.white && (whiteSent === null || t - whiteSent >= WHITE_EVERY_MS)) {
@@ -4438,7 +4476,7 @@ const Lifecycle = (() => {
   return {
     DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, sessionOpened, endButtons, drain, keepMarks, faultOf, beatStatus, start,
     RELOAD_VIA_APP, RELOAD_KEY, RELOAD_ACK, TAP_RELOAD, createStale, reloadPage, takeReloadNote,
-    MISS_KEY, createBlank,
+    MISS_KEY, createBlank, HUMAN_KEY, HUMAN_HOLD_MS,
   };
 })();
 const FRAME_CSS = "html[data-ipad-frame-lock][data-ipad-frame-call] {\n  -webkit-touch-callout: none !important;\n  -webkit-user-select: none !important;\n  user-select: none !important;\n  touch-action: none !important;\n}\nhtml[data-ipad-frame-call] body *:not([data-ipad-frame-surface]):not([data-ipad-frame-surface] *) {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-up] {\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  perspective: none !important;\n  transform-style: flat !important;\n  offset-path: none !important;\n  content-visibility: visible !important;\n  filter: none !important;\n  -webkit-backdrop-filter: none !important;\n  backdrop-filter: none !important;\n  contain: none !important;\n  container-type: normal !important;\n  will-change: auto !important;\n  clip-path: none !important;\n  -webkit-mask: none !important;\n  mask: none !important;\n  opacity: 1 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] {\n  position: fixed !important;\n  inset: 0 !important;\n  width: auto !important;\n  height: auto !important;\n  min-width: 0 !important;\n  min-height: 0 !important;\n  max-width: none !important;\n  max-height: none !important;\n  margin: 0 !important;\n  border-radius: 0 !important;\n  transform: none !important;\n  translate: none !important;\n  scale: none !important;\n  rotate: none !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  z-index: 2147483646 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] :is(button, [role=\"button\"]):not([data-ipad-frame-allow]),\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [role=\"status\"] {\n  visibility: hidden !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] {\n  opacity: 1 !important;\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-allow] {\n  visibility: visible !important;\n  pointer-events: auto !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] > [role=\"group\"] {\n  width: auto !important;\n  max-width: none !important;\n  height: auto !important;\n  max-height: none !important;\n  gap: 8px !important;\n  padding: 8px !important;\n  border-radius: 9999px !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] :is(button, [role=\"button\"], [data-ipad-frame-allow]) {\n  width: 64px !important;\n  height: 64px !important;\n  min-width: 64px !important;\n  min-height: 64px !important;\n  max-width: none !important;\n  max-height: none !important;\n  flex: 0 0 64px !important;\n  padding: 0 !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] :is(button, [role=\"button\"], [data-ipad-frame-allow]) > span {\n  width: 40px !important;\n  height: 40px !important;\n  min-width: 40px !important;\n  min-height: 40px !important;\n  margin: 4px !important;\n  flex: 0 0 40px !important;\n}\nhtml[data-ipad-frame-call] [data-ipad-frame-surface] [data-testid=\"voice-video-controls\"] :is(button, [role=\"button\"], [data-ipad-frame-allow]) svg {\n  width: 100% !important;\n  height: 100% !important;\n}\n";

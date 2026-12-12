@@ -49,6 +49,9 @@ const Lifecycle = (() => {
   const WHITE_FLOOR_MS = 40000;
   const MISS_MAX = 2;
   const MISS_KEY = 'ipad-frame-js:misses';
+  const HUMAN_KEY = 'ipad-frame-js:human';
+  const HUMAN_HOLD_MS = 10 * 60 * 1000;
+  const LOGIN_SEEN_MS = 60 * 60 * 1000;
   const PRESEND_DEFAULTS = Object.freeze({
     presendSampleMs: 200,
     presendMoveDiff: 8,
@@ -1066,15 +1069,50 @@ const Lifecycle = (() => {
       }
       return acts;
     }
+    const human = { human: null, login: null };
+    try {
+      const s = sessionOf(g);
+      const v = s ? JSON.parse(s.getItem(HUMAN_KEY) || 'null') : null;
+      if (v && typeof v === 'object') for (const k of ['human', 'login']) if (typeof v[k] === 'number' && isFinite(v[k])) human[k] = v[k];
+    } catch (_) {}
+    const keepHuman = () => {
+      try {
+        const s = sessionOf(g);
+        if (s) s.setItem(HUMAN_KEY, JSON.stringify(human));
+      } catch (_) {}
+    };
+    const within = (at, ms) => {
+      const d = at === null ? NaN : Date.now() - at;
+      return d >= 0 && d < ms;
+    };
+    const markHuman = (e) => {
+      if (!e || e.isTrusted !== true || !within(human.login, LOGIN_SEEN_MS)) return;
+      human.human = Date.now();
+      keepHuman();
+    };
+    if (typeof doc.addEventListener === 'function') {
+      for (const type of ['pointerdown', 'touchstart', 'keydown', 'input']) doc.addEventListener(type, markHuman, true);
+    }
+    function loginNow() {
+      if (loginVisible(doc, g)) {
+        const t = Date.now();
+        if (human.login === null || t - human.login >= 1000) {
+          human.login = t;
+          keepHuman();
+        }
+        return true;
+      }
+      return within(human.login, LOGIN_SEEN_MS) && within(human.human, HUMAN_HOLD_MS);
+    }
     function stillWhite() {
-      const ok = !blank.shown && !machine.curtain && machine.state !== 'call' && doc.visibilityState !== 'hidden' && !loginVisible(doc, g);
+      const ok = !blank.shown && !machine.curtain && machine.state !== 'call' && doc.visibilityState !== 'hidden' && !loginNow();
       if (!ok) blank.rearm();
       return ok;
     }
     g[TAP_RELOAD] = () => {
       if (doc.visibilityState === 'hidden') return 'hidden';
       if (machine.curtain || machine.state === 'call') return 'shown';
-      if (loginVisible(doc, g)) return 'login';
+      if (loginNow()) return 'login';
       if (reloading && (reloading.result === null || reloading.result === 'self')) return 'busy';
       const b = blank.tap(now());
       if (b !== 'reload') return b;
@@ -1624,7 +1662,7 @@ const Lifecycle = (() => {
           });
           if (!asked) stale.rearm();
         }
-        const login = visible && !blank.shown && loginVisible(doc, g);
+        const login = visible && !blank.shown && loginNow();
         const fast = machine.tapPending || machine.nearPending || staleBorn;
         const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast });
         if (blank.white && (whiteSent === null || t - whiteSent >= WHITE_EVERY_MS)) {
@@ -1778,6 +1816,6 @@ const Lifecycle = (() => {
   return {
     DEFAULTS, FIRED_KEY, MAX_REMARKS, TEXT, textFor, parseTimes, dueKey, createMachine, sessionOpened, endButtons, drain, keepMarks, faultOf, beatStatus, start,
     RELOAD_VIA_APP, RELOAD_KEY, RELOAD_ACK, TAP_RELOAD, createStale, reloadPage, takeReloadNote,
-    MISS_KEY, createBlank,
+    MISS_KEY, createBlank, HUMAN_KEY, HUMAN_HOLD_MS,
   };
 })();

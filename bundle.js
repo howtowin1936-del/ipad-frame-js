@@ -3130,6 +3130,16 @@ const Lifecycle = (() => {
     };
   }
 
+  const LOGIN_TYPES = ['password', 'email', 'tel'];
+  const LOGIN_AUTOCOMPLETE = ['username', 'email', 'tel', 'current-password', 'new-password', 'one-time-code', 'webauthn'];
+  const LOGIN_INPUTMODE = ['email', 'tel', 'numeric'];
+  function isLoginInput(e) {
+    if (!e || typeof e.getAttribute !== 'function') return false;
+    const attr = (k) => String(e.getAttribute(k) || '').trim().toLowerCase();
+    if (LOGIN_TYPES.includes(attr('type'))) return true;
+    if (attr('autocomplete').split(/\s+/).some((w) => LOGIN_AUTOCOMPLETE.includes(w))) return true;
+    return LOGIN_INPUTMODE.includes(attr('inputmode'));
+  }
   function loginVisible(doc, g) {
     const shown = (e) => {
       try {
@@ -3142,8 +3152,7 @@ const Lifecycle = (() => {
     };
     const walk = (root) => {
       for (const e of root.querySelectorAll('input')) {
-        const type = e && typeof e.getAttribute === 'function' ? String(e.getAttribute('type') || '').trim().toLowerCase() : '';
-        if ((type === 'password' || type === 'email') && shown(e)) return true;
+        if (isLoginInput(e) && shown(e)) return true;
       }
       for (const e of root.querySelectorAll('*')) if (e && e.shadowRoot && walk(e.shadowRoot)) return true;
       return false;

@@ -122,6 +122,7 @@ const Lifecycle = (() => {
     let openUntil = typeof o.openUntil === 'number' ? o.openUntil : null;
     let curtain = null;
     let curtainHeld = false;
+    let keepCurtain = false;
     let near = false;
     let nearDone = false;
     let nearTry = -Infinity;
@@ -138,7 +139,7 @@ const Lifecycle = (() => {
     let nearUntil = typeof o.nearUntil === 'number' && isFinite(o.nearUntil) ? o.nearUntil : null;
 
     function curtainActs(acts) {
-      const want = state === 'wait' && (logged || pressedAt !== null || curtainHeld);
+      const want = state === 'wait' && (logged || pressedAt !== null || curtainHeld || keepCurtain);
       if (want !== curtain) {
         curtain = want;
         acts.push(want ? 'curtain:show' : 'curtain:hide');
@@ -164,6 +165,7 @@ const Lifecycle = (() => {
       if (typeof t !== 'number' || !isFinite(t)) throw new TypeError('t が数でない');
       const acts = [];
       logged = !!(view && view.logged);
+      keepCurtain = !!(view && view.keepCurtain);
       const inCall = !!(view && view.inCall);
       const live = inCall && (!view || view.live === undefined || !!view.live);
       if (inCall && !live) {
@@ -361,6 +363,9 @@ const Lifecycle = (() => {
       },
       get stuck() {
         return stuck;
+      },
+      get ghost() {
+        return ghostAt !== null;
       },
     };
   }
@@ -847,6 +852,8 @@ const Lifecycle = (() => {
     const startedAt = now();
     markBoot('lifecycleStartMs', startedAt);
     const cfg = (frame && frame.config) || {};
+    const presenceEnabled = cfg.presenceEnabled === true;
+    const staleReload = cfg.staleReload === true;
     const presenceLate = cfg.presenceLate !== false;
     const presend = cfg.presend === true;
     const p = {};
@@ -921,6 +928,7 @@ const Lifecycle = (() => {
     if (rec.kind !== 'muse') return rec;
 
     const root = doc.documentElement;
+    let scheduleTick = () => {};
     let curtainAt = null;
     const curtain = Curtain.create(doc, {
       onTap: () => {
@@ -1029,13 +1037,19 @@ const Lifecycle = (() => {
       postCover('clear');
     };
     function deadPage() {
-      const gone = stale.goneSince;
-      const first = stale.firstGone;
-      const due = stale.due;
-      const swap = gone !== null && first !== null && curtainAt !== null && first >= curtainAt && gone - curtainAt < SWAP_MS &&
-        due !== null && now() < due;
-      return machine.state === 'wait' && machine.curtain && gone !== null && !swap &&
-        waitVideos(doc, camera ? camera.video : null).present === 0 && doc.visibilityState !== 'hidden';
+      if (!machine.curtain || doc.visibilityState === 'hidden' || machine.state !== 'wait') return false;
+      if (staleReload) {
+        const gone = stale.goneSince;
+        const first = stale.firstGone;
+        const due = stale.due;
+        const swap = gone !== null && first !== null && curtainAt !== null && first >= curtainAt && gone - curtainAt < SWAP_MS &&
+          due !== null && now() < due;
+        return gone !== null && !swap && waitVideos(doc, camera ? camera.video : null).present === 0;
+      }
+      if (Call.find(doc).reason === 'none') return true;
+      if (!hadWaitVideos) return false;
+      const swap = curtainAt !== null && now() - curtainAt < SWAP_MS;
+      return !swap && waitVideos(doc, camera ? camera.video : null).present === 0;
     }
     function reloadDead(why, mark) {
       const acts = [];
@@ -1134,6 +1148,9 @@ const Lifecycle = (() => {
     let presenceRetryAt = null;
     let presenceLastErr = null;
     let busy = false;
+    let onDemandOpening = false;
+    let cancelOnDemandOpen = null;
+    let hadWaitVideos = false;
     let lastSentSig = null;
     let presendAfter = 0;
     let presending = null;
@@ -1271,6 +1288,13 @@ const Lifecycle = (() => {
     }
 
     let self = null;
+    const stopTempCam = (tempCam) => {
+      if (!tempCam) return;
+      if (camera === tempCam) camera = null;
+      if (!cfg.camera && typeof tempCam.stop === 'function') {
+        try { tempCam.stop(); } catch (e) { err('photo', e); }
+      }
+    };
     async function shootFlow(hit, call) {
       const inSameCall = () => activeCall === call;
       if (!inSameCall()) return;
@@ -1289,36 +1313,111 @@ const Lifecycle = (() => {
       const text = textFor(word);
       const shot = { at, word, ok: false, why: null };
       push(rec.shots, shot);
-      const camEnd = now() + HOLD_WAIT_MS;
-      while (!camera && presenceLate && rec.presence !== 'failed' && inSameCall() && now() < camEnd) {
-        await new Promise((r) => g.setTimeout(r, 50));
-      }
-      if (!inSameCall()) {
-        shot.why = 'ended';
-        return;
-      }
-      if (!camera) {
-        shot.why = 'no-camera';
-        return;
-      }
-      const last = call.lastPhoto;
-      if (text && !busy && last?.presend && last.at <= t0 && t0 - last.at <= p.presendFreshMs &&
-          call.previous && now() - call.previous.at <= p.presendSampleMs * 2 &&
-          doc.visibilityState !== 'hidden' && frameDiff(call.sample(camera.video || camera), last.frame) <= p.presendSameDiff) {
-        shot.ok = true;
-        shot.why = 'present';
-        return;
-      }
-      if (presending) await presending;
-      if (!inSameCall()) {
-        shot.why = 'ended';
-        return;
-      }
-      if (busy) {
+      if (!camera && !presenceEnabled && onDemandOpening) {
         shot.why = 'busy';
         return;
       }
-      await sendPhoto(shot, cfg.photoText === true ? text : null, call, t0);
+      let tempCam = null;
+      let tempStopped = false;
+      const closeTemp = () => {
+        if (!tempCam || tempStopped) return;
+        tempStopped = true;
+        stopTempCam(tempCam);
+      };
+      try {
+        if (!camera) {
+          if (presenceEnabled) {
+            const camEnd = now() + HOLD_WAIT_MS;
+            while (!camera && presenceLate && rec.presence !== 'failed' && inSameCall() && now() < camEnd) {
+              await new Promise((r) => g.setTimeout(r, 50));
+            }
+          } else {
+            let openAborted = false;
+            let innerCancel = null;
+            let rejectCancel = null;
+            let openTimer = null;
+            const openOpts = {
+              isCancelled: () => openAborted || !inSameCall(),
+              onCancel: (fn) => {
+                innerCancel = fn;
+                return () => {
+                  if (innerCancel === fn) innerCancel = null;
+                };
+              },
+            };
+            const abortOpen = (why) => {
+              if (openAborted) return;
+              openAborted = true;
+              if (innerCancel) {
+                const fn = innerCancel;
+                innerCancel = null;
+                try { fn(); } catch (_) {}
+              }
+              if (rejectCancel) rejectCancel(new Error(why));
+            };
+            const cancelP = new Promise((_, rej) => { rejectCancel = rej; });
+            const open = typeof cfg.openCamera === 'function' ? () => cfg.openCamera(openOpts) : () => Presence.openCamera(undefined, openOpts);
+            onDemandOpening = true;
+            cancelOnDemandOpen = () => abortOpen('camera open ended');
+            const openP = Promise.resolve().then(() => (cfg.camera ? cfg.camera : open()));
+            openP.then((lateCam) => {
+              if (openAborted && lateCam) stopTempCam(lateCam);
+            }, () => {});
+            try {
+              if (typeof g.setTimeout === 'function' && !cfg.camera) {
+                openTimer = g.setTimeout(() => abortOpen('camera open timeout'), HOLD_WAIT_MS);
+              }
+              tempCam = await Promise.race([openP, cancelP]);
+            } catch (e) {
+              if (!inSameCall() || openAborted && !inSameCall()) {
+                shot.why = 'ended';
+              } else {
+                shot.why = 'no-camera';
+                err('photo', e);
+              }
+              return;
+            } finally {
+              if (openTimer !== null && typeof g.clearTimeout === 'function') g.clearTimeout(openTimer);
+              cancelOnDemandOpen = null;
+              onDemandOpening = false;
+            }
+            if (!inSameCall()) {
+              closeTemp();
+              shot.why = 'ended';
+              return;
+            }
+            camera = tempCam;
+          }
+        }
+        if (!inSameCall()) {
+          shot.why = 'ended';
+          return;
+        }
+        if (!camera) {
+          shot.why = 'no-camera';
+          return;
+        }
+        const last = call.lastPhoto;
+        if (text && !busy && last?.presend && last.at <= t0 && t0 - last.at <= p.presendFreshMs &&
+            call.previous && now() - call.previous.at <= p.presendSampleMs * 2 &&
+            doc.visibilityState !== 'hidden' && frameDiff(call.sample(camera.video || camera), last.frame) <= p.presendSameDiff) {
+          shot.ok = true;
+          shot.why = 'present';
+          return;
+        }
+        if (presending) await presending;
+        if (!inSameCall()) {
+          shot.why = 'ended';
+          return;
+        }
+        if (busy) {
+          shot.why = 'busy';
+          return;
+        }
+        await sendPhoto(shot, cfg.photoText === true ? text : null, call, t0);
+      } finally {
+        closeTemp();
+      }
     }
 
     async function sendPhoto(shot, text, call, t0, candidate = null) {
@@ -1471,6 +1570,7 @@ const Lifecycle = (() => {
           if (!curtain.shown) curtainAt = now();
           curtain.show();
           markBoot('curtainDownMs');
+          if (!staleReload) pauseWaitVideos();
         } else if (a === 'curtain:hide') {
           if (machine.curtain) return null;
           const wasShown = curtain.shown;
@@ -1548,7 +1648,7 @@ const Lifecycle = (() => {
           saveMisses();
           call.mic = { entry: null, done: false, pressedAt: null, startedAt: now() };
           if (presence) presence.setInCall(true);
-          holdStart();
+          if (presenceEnabled) holdStart();
           if (!listen) {
             try {
               listen = Listen.start({ doc, onHit: (hit) => shootFlow(hit, call), onError: (e) => err('listen', e) });
@@ -1567,8 +1667,14 @@ const Lifecycle = (() => {
           if (listen) listen.stop();
           listen = null;
           holdEnd();
+          if (cancelOnDemandOpen) {
+            const fn = cancelOnDemandOpen;
+            cancelOnDemandOpen = null;
+            try { fn(); } catch (_) {}
+          }
+          if (!presenceEnabled && camera) stopTempCam(camera);
           reviveCamera('wait');
-          stale.callEnd(now());
+          if (staleReload) stale.callEnd(now());
         } else if (a === 'call:hangup') {
           const e = endButtons(doc);
           const b = e.live.length === 0 ? e.all[0] : null;
@@ -1579,11 +1685,12 @@ const Lifecycle = (() => {
       });
       setFault();
       lock.hold(machine.pressing);
+      scheduleTick();
     }
 
     const presenceDeadline = startedAt + PRESENCE_WAIT_MS;
     function maybeStartPresence() {
-      if (presenceStarted || doc.visibilityState === 'hidden') return;
+      if (!presenceEnabled || presenceStarted || doc.visibilityState === 'hidden') return;
       if (presenceRetryAt !== null) {
         if (now() >= presenceRetryAt) startPresence();
         return;
@@ -1596,6 +1703,7 @@ const Lifecycle = (() => {
     function observePage() {
       try {
         const v = view(machine.openPending || machine.tapPending || machine.nearPending || boot.callButtonReadyMs === undefined);
+        if (!staleReload && curtainAt !== null && !v.logged && !v.inCall && !loginNow()) v.keepCurtain = true;
         if (doc.visibilityState === 'hidden') v.callReady = false;
         if (remind) v.remind = remind.scan(Date.now());
         apply(machine.observe(now(), Date.now(), v));
@@ -1631,40 +1739,65 @@ const Lifecycle = (() => {
         err('observer', e);
       }
     }
+    function pauseWaitVideo(v) {
+      if (typeof v.pause === 'function' && !v.paused) {
+        try { v.pause(); } catch (_) {}
+      }
+      if (!watchedVideos.has(v) && typeof v.addEventListener === 'function') {
+        watchedVideos.add(v);
+        v.addEventListener('play', () => {
+          if (machine.state === 'wait' && machine.curtain && !staleReload && typeof v.pause === 'function') {
+            try { v.pause(); } catch (_) {}
+          }
+        });
+      }
+    }
+    function pauseWaitVideos() {
+      const s = waitVideos(doc, camera ? camera.video : null, pauseWaitVideo);
+      if (s.present > 0) hadWaitVideos = true;
+      return s.present;
+    }
     let zero = null;
     let zeroFrom = null;
     function watchStale() {
       try {
         const visible = doc.visibilityState !== 'hidden';
         const wait = machine.state === 'wait';
-        const videos = wait && visible ? waitVideos(doc, camera ? camera.video : null, watchVideo) : null;
         const t = now();
-        const d = stale.observe(t, { visible, wait, curtain: machine.curtain, pressing: machine.pressing, near: machine.nearBusy(t), watch: rec.presence === 'on' && !stalled, videos });
-        const fg = stale.firstGone;
-        if (zero === null && fg !== null && !machine.pressing) {
-          zero = { at: wallOf(fg), from: machine.curtain && curtainAt !== null ? Math.round(fg - curtainAt) : null, ms: null, end: null };
-          zeroFrom = fg;
-          rec.zeros.push(zero);
-          if (rec.zeros.length > ZERO_MAX) rec.zeros.shift();
-        } else if (zero !== null && fg === null) {
-          const back = !!videos && videos.present > 0;
-          zero.end = back ? 'back' : 'call';
-          if (back) zero.ms = Math.round(t - zeroFrom);
-          zero = null;
+        let videos = null;
+        if (staleReload) {
+          videos = wait && visible ? waitVideos(doc, camera ? camera.video : null, watchVideo) : null;
+          const d = stale.observe(t, { visible, wait, curtain: machine.curtain, pressing: machine.pressing, near: machine.nearBusy(t), watch: rec.presence === 'on' && !stalled, videos });
+          const fg = stale.firstGone;
+          if (zero === null && fg !== null && !machine.pressing) {
+            zero = { at: wallOf(fg), from: machine.curtain && curtainAt !== null ? Math.round(fg - curtainAt) : null, ms: null, end: null };
+            zeroFrom = fg;
+            rec.zeros.push(zero);
+            if (rec.zeros.length > ZERO_MAX) rec.zeros.shift();
+          } else if (zero !== null && fg === null) {
+            const back = !!videos && videos.present > 0;
+            zero.end = back ? 'back' : 'call';
+            if (back) zero.ms = Math.round(t - zeroFrom);
+            zero = null;
+          }
+          if (d === 'reload' || d === 'aftercall') {
+            const mark = d === 'reload' ? { goneAt: Math.round(Date.now() - (t - stale.firstGone)) } : {};
+            const asked = ask(d === 'reload' ? 'stale' : 'aftercall', mark, () => {
+              const ok = stale.asked && doc.visibilityState !== 'hidden' && machine.state === 'wait' && machine.curtain && !machine.pressing &&
+                !machine.nearBusy(now()) && (d === 'reload' || (rec.presence === 'on' && !stalled));
+              if (!ok) stale.rearm();
+              return ok;
+            });
+            if (!asked) stale.rearm();
+          }
+          wakeAt('stale', stale.due);
+        } else if (wait && visible && machine.curtain) {
+          pauseWaitVideos();
         }
-        if (d === 'reload' || d === 'aftercall') {
-          const mark = d === 'reload' ? { goneAt: Math.round(Date.now() - (t - stale.firstGone)) } : {};
-          const asked = ask(d === 'reload' ? 'stale' : 'aftercall', mark, () => {
-            const ok = stale.asked && doc.visibilityState !== 'hidden' && machine.state === 'wait' && machine.curtain && !machine.pressing &&
-              !machine.nearBusy(now()) && (d === 'reload' || (rec.presence === 'on' && !stalled));
-            if (!ok) stale.rearm();
-            return ok;
-          });
-          if (!asked) stale.rearm();
-        }
-        const login = visible && !blank.shown && loginNow();
+        const shownNow = machine.curtain || machine.state === 'call';
+        const login = visible && !blank.shown && !shownNow && loginNow();
         const fast = machine.tapPending || machine.nearPending || staleBorn;
-        const b = blank.observe(t, { visible, shown: machine.curtain || machine.state === 'call', login, fast });
+        const b = blank.observe(t, { visible, shown: shownNow, login, fast });
         if (blank.white && (whiteSent === null || t - whiteSent >= WHITE_EVERY_MS)) {
           const h = g.webkit && g.webkit.messageHandlers ? g.webkit.messageHandlers.frameState : null;
           if (h && typeof h.postMessage === 'function') {
@@ -1681,7 +1814,6 @@ const Lifecycle = (() => {
           const asked = ask('nocurtain', { whiteN: blank.n, whiteSince: wallOf(blank.since) }, stillWhite);
           if (!asked) blank.rearm();
         }
-        wakeAt('stale', stale.due);
         wakeAt('blank', blank.due(fast));
         rec.stale.n = stale.n;
         rec.stale.seen = stale.seen;
@@ -1696,9 +1828,33 @@ const Lifecycle = (() => {
       }
       setFault();
     }
+    const tickMs = machine.options.tickMs;
+    const idleTickMs = Number.isFinite(cfg.idleTickMs) && cfg.idleTickMs >= tickMs ? cfg.idleTickMs : 10000;
+    const moThrottleMs = Number.isFinite(cfg.moThrottleMs) && cfg.moThrottleMs >= 0 ? cfg.moThrottleMs : 500;
+    const isIdleWait = () =>
+      !staleReload && machine.state === 'wait' && machine.curtain && !machine.pressing &&
+      !machine.ghost && !machine.openPending && !machine.tapPending && !machine.nearPending && !blank.white;
+    let tickTimer = null;
+    let tickDelay = null;
+    scheduleTick = function () {
+      if (typeof g.setTimeout !== 'function') return;
+      const want = isIdleWait() ? idleTickMs : tickMs;
+      if (tickTimer !== null) {
+        if (tickDelay === want) return;
+        if (typeof g.clearTimeout === 'function') g.clearTimeout(tickTimer);
+        tickTimer = null;
+      }
+      tickDelay = want;
+      tickTimer = g.setTimeout(() => {
+        tickTimer = null;
+        tickDelay = null;
+        tick();
+      }, want);
+    };
     const tick = () => {
       observePage();
       maybeStartPresence();
+      scheduleTick();
     };
     let wasHidden = doc.visibilityState === 'hidden';
     if (typeof doc.addEventListener === 'function') {
@@ -1738,8 +1894,35 @@ const Lifecycle = (() => {
         maybeStartPresence();
       }, true);
     }
+    let moTimer = null;
+    let moPending = false;
+    let lastMoAt = -Infinity;
+    const onMutate = () => {
+      if (!isIdleWait() || moThrottleMs <= 0) {
+        if (moTimer !== null && typeof g.clearTimeout === 'function') {
+          g.clearTimeout(moTimer);
+          moTimer = null;
+          moPending = false;
+        }
+        tick();
+        return;
+      }
+      const elapsed = now() - lastMoAt;
+      if (elapsed >= moThrottleMs) {
+        lastMoAt = now();
+        tick();
+      } else if (!moPending && typeof g.setTimeout === 'function') {
+        moPending = true;
+        moTimer = g.setTimeout(() => {
+          moTimer = null;
+          moPending = false;
+          lastMoAt = now();
+          tick();
+        }, moThrottleMs - elapsed);
+      }
+    };
     try {
-      new g.MutationObserver(tick).observe(root, {
+      new g.MutationObserver(onMutate).observe(root, {
         childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled', 'aria-hidden', 'inert', 'hidden'],
       });
     } catch (e) {
@@ -1747,7 +1930,7 @@ const Lifecycle = (() => {
     }
 
     async function startPresence() {
-      if (presenceStarted) return;
+      if (!presenceEnabled || presenceStarted) return;
       presenceStarted = true;
       g.clearTimeout(presenceTimer);
       rec.presence = 'off';
@@ -1803,13 +1986,13 @@ const Lifecycle = (() => {
         presenceStarted = false;
       }
     }
-    if (presenceLate) {
+    if (presenceLate && presenceEnabled) {
       rec.presence = 'wait';
       presenceTimer = g.setTimeout(maybeStartPresence, Math.max(0, presenceDeadline - now()));
     }
     tick();
-    g.setInterval(tick, machine.options.tickMs);
-    if (!presenceLate) startPresence();
+    if (typeof g.setTimeout !== 'function') g.setInterval(tick, tickMs);
+    if (!presenceLate && presenceEnabled) startPresence();
     return rec;
   }
 

@@ -543,9 +543,9 @@ const Presence = (() => {
     return createTask(files, 'FaceLandmarker', {
       baseOptions: { modelAssetBuffer: files.landmarker, delegate: 'CPU' },
       runningMode: 'IMAGE',
-      numFaces: 2,
-      outputFaceBlendshapes: true,
-      outputFacialTransformationMatrixes: true,
+      numFaces: 1,
+      outputFaceBlendshapes: false,
+      outputFacialTransformationMatrixes: false,
       minFaceDetectionConfidence: ms,
       minFacePresenceConfidence: ms,
     });
@@ -558,33 +558,63 @@ const Presence = (() => {
     else video.addEventListener('loadeddata', onFirstFrame, { once: true });
   }
 
-  async function openCamera(onFirstFrame) {
+  async function openCamera(onFirstFrame, opts) {
     const md = navigator.mediaDevices;
     const c = { video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 5 } }, audio: false };
     const raw = globalThis.MediaDevices && MediaDevices.prototype.getUserMedia;
     const stream = await (raw ? raw.call(md, c) : md.getUserMedia(c));
+    const stopStream = () => {
+      for (const t of stream.getTracks()) t.stop();
+    };
+    if (opts && typeof opts.isCancelled === 'function' && opts.isCancelled()) {
+      stopStream();
+      throw new Error('camera open cancelled');
+    }
     const v = document.createElement('video');
     v.muted = true;
     v.playsInline = true;
     v.setAttribute('playsinline', '');
     v.srcObject = stream;
     v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none';
+    let stopped = false;
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      stopStream();
+      v.remove();
+    };
+    let timer = null;
+    let unreg = null;
     try {
       document.documentElement.appendChild(v);
       watchFirstFrame(v, onFirstFrame);
-      await v.play();
+      const playMs = opts && Number.isFinite(opts.playTimeoutMs) && opts.playTimeoutMs > 0 ? opts.playTimeoutMs : REVIVE_WAIT_MS;
+      await new Promise((resolve, reject) => {
+        let done = false;
+        const finish = (ok, val) => {
+          if (done) return;
+          done = true;
+          if (timer !== null) clearTimeout(timer);
+          if (unreg) unreg();
+          ok ? resolve(val) : reject(val);
+        };
+        timer = setTimeout(() => finish(false, new Error('camera play timeout')), playMs);
+        if (opts && typeof opts.onCancel === 'function') {
+          unreg = opts.onCancel(() => finish(false, new Error('camera open cancelled')));
+        }
+        Promise.resolve(v.play()).then(
+          () => finish(true),
+          (e) => finish(false, e),
+        );
+      });
     } catch (e) {
-      for (const t of stream.getTracks()) t.stop();
-      v.remove();
+      cleanup();
       throw e;
     }
     return {
       video: v,
       stream,
-      stop() {
-        for (const t of stream.getTracks()) t.stop();
-        v.remove();
-      },
+      stop: cleanup,
     };
   }
 
@@ -770,6 +800,7 @@ const Presence = (() => {
     };
     function tick() {
       if (stopped) return;
+      if (machine.inCall) return null;
       const t = now();
       let faces = [];
       let w = canvas.width || 320;
@@ -793,12 +824,14 @@ const Presence = (() => {
         }
         try {
           const k = 320 / Math.max(vw, vh);
-          canvas.width = Math.round(vw * k);
-          canvas.height = Math.round(vh * k);
-          g.drawImage(v, 0, 0, canvas.width, canvas.height);
+          const cw = Math.round(vw * k);
+          const ch = Math.round(vh * k);
+          if (canvas.width !== cw) canvas.width = cw;
+          if (canvas.height !== ch) canvas.height = ch;
+          g.drawImage(v, 0, 0, cw, ch);
           if (boot) boot.count('detections');
           faces = toFaces(det.detect(canvas));
-          w = canvas.width;
+          w = cw;
           nearNow = faces.some((f) => judgeFace(f, w, mo).near);
           if (lm && nearNow) {
             const t1 = now();

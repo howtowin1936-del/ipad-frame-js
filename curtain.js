@@ -59,6 +59,23 @@ const Curtain = (() => {
         el.id = ID;
         el.setAttribute('aria-hidden', 'true');
         for (const [k, v] of STYLE) el.style.setProperty(k, v, 'important');
+        if (typeof el.appendChild === 'function') {
+          const wrap = doc.createElement('div');
+          for (const [k, v] of [
+            ['display', 'flex'],
+            ['align-items', 'center'],
+            ['justify-content', 'center'],
+            ['width', '100%'],
+            ['height', '100%'],
+            ['pointer-events', 'none'],
+            ['user-select', 'none'],
+            ['color', 'rgba(255, 255, 255, 0.35)'],
+            ['font-size', '20px'],
+            ['text-align', 'center'],
+          ]) wrap.style.setProperty(k, v, 'important');
+          wrap.textContent = '画面をタッチするとお話できます';
+          el.appendChild(wrap);
+        }
         listen(el);
       }
       if (!el.isConnected) doc.documentElement.appendChild(el);
